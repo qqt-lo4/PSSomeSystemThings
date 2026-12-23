@@ -160,6 +160,14 @@
     .PARAMETER Versions
         .NET Framework and PowerShell versions.
 
+    .PARAMETER AssemblyCopies
+        Every copy of the .NET assemblies listed in -AssemblyName (Framework folders and GAC)
+        with its exact version. Security fixes are delivered in specific DLLs and the copies do
+        not all get updated together.
+
+    .PARAMETER AssemblyName
+        Assemblies searched by -AssemblyCopies. Default: System.Web (ASP.NET runtime).
+
     .PARAMETER IISSites
         IIS sites and bindings (state, protocol, IP, port, host header, whether a listener is
         really open, application pool runtime / identity, root path). Shows whether IIS actually
@@ -354,6 +362,8 @@
         [switch]$TimeSync,
         [switch]$Versions,
         [switch]$IISSites,
+        [switch]$AssemblyCopies,
+        [string[]]$AssemblyName = @('System.Web'),
         [switch]$IISApplications,
         [switch]$PasswordPolicy,
         [switch]$UserRights,
@@ -387,7 +397,7 @@
         $aTopicNames = @('SystemSummary','NetworkAdapters','NetworkRoutes','Disks','HostsFile','InstalledApps',
             'LocalUsers','LocalGroups','Sessions','Shares','Services','ListeningPorts','Processes','StartupItems',
             'ScheduledTasks','RolesFeatures','Drivers','Hotfixes','PendingReboot','WindowsUpdate','TimeSync',
-            'Versions','IISSites','IISApplications','PasswordPolicy','UserRights','AuditPolicy','PowerShellLogging','Firewall','FirewallRules',
+            'Versions','AssemblyCopies','IISSites','IISApplications','PasswordPolicy','UserRights','AuditPolicy','PowerShellLogging','Firewall','FirewallRules',
             'RDP','SecurityOptions','AdministrativeTemplates','SMB','Defender','DefenderExclusions',
             'SecurityCenter','BitLocker','Certificates','TrustedCertificates','GPOResult','EventLogConfig',
             'EventEntries')
@@ -424,7 +434,7 @@
             'Startup Items' = 'StartupItems'; 'Scheduled Tasks' = 'ScheduledTasks'; 'Roles & Features' = 'RolesFeatures'
             'Third-Party Drivers' = 'Drivers'; 'Hotfixes' = 'Hotfixes'; 'Pending Reboot' = 'PendingReboot'
             'Windows Update' = 'WindowsUpdate'; 'Time Synchronization' = 'TimeSync'
-            'Framework & PowerShell Versions' = 'Versions'; 'IIS Sites & Bindings' = 'IISSites'; 'IIS Applications' = 'IISApplications'
+            'Framework & PowerShell Versions' = 'Versions'; '.NET Assembly Copies' = 'AssemblyCopies'; 'IIS Sites & Bindings' = 'IISSites'; 'IIS Applications' = 'IISApplications'
             'Local Password Policy' = 'PasswordPolicy'; 'User Rights Assignment' = 'UserRights'; 'Audit Policy' = 'AuditPolicy'
             'PowerShell Logging' = 'PowerShellLogging'; 'Firewall Profiles' = 'Firewall'
             'Firewall Rules (inbound allow)' = 'FirewallRules'; 'RDP Configuration' = 'RDP'; 'Security Options' = 'SecurityOptions'
@@ -836,6 +846,13 @@
                         $aSpecs.Add(@{ Tab = $sServer; Title = 'Framework & PowerShell Versions'; Name = 'PowerShell'; Data = @($oDotNet) })
                     }
                 } catch { Write-Warning "$sCallerName : '$sServer' versions - $($_.Exception.Message)" } }
+
+                if ($hSel.AssemblyCopies) { Update-InnerProgress 'Assembly copies'
+                try {
+                    $aAsm = @(Get-DotNetAssemblyCopy -Name $AssemblyName -Session $oSession)
+                    if ($aAsm.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = '.NET Assembly Copies'; Name = 'Path'; Data = $aAsm
+                        ColumnOrder = @('Assembly', 'Version', 'Runtime', 'Location', 'LastWriteTime', 'Path') }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' assembly copies - $($_.Exception.Message)" } }
 
                 # --- IIS sites & bindings (reused module function; nothing returned when IIS is absent) ---
                 if ($hSel.IISSites) { Update-InnerProgress 'IIS sites'

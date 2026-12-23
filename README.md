@@ -56,11 +56,17 @@ Test-IsAdmin
 | `Add-PathToEnvironment` | Adds a directory path to the system or user PATH environment variable |
 | `Test-ExeInPath` | Searches for an executable file in PATH directories |
 
+### DotNet
+
+| Function | Description |
+|----------|-------------|
+| `Get-DotNetVersions` | Retrieves installed .NET Framework versions, exact 4.x build and runtime file versions |
+| `Get-DotNetAssemblyCopy` | Lists every copy of given .NET assemblies (Framework folders, GAC, optional extra paths) with exact versions |
+
 ### Info
 
 | Function | Description |
 |----------|-------------|
-| `Get-DotNetVersions` | Retrieves installed .NET Framework versions |
 | `Get-IPConfiguration` | Retrieves IP configuration for active network interfaces |
 | `Get-LocaleFormats` | Retrieves locale formats (fr-FR, fr, etc.) |
 | `Get-OS` | Returns the operating system name |
@@ -170,6 +176,7 @@ PSSomeSystemThings/
 ├── README.md
 ├── Drive/                         # Disk and volume management
 ├── Environment/                   # PATH and environment utilities
+├── DotNet/                        # .NET Framework versions and assembly copies
 ├── Info/                          # System information and diagnostics
 ├── KnownFolders/                  # Well-known system folder paths
 ├── Map/                           # Network drive mapping
