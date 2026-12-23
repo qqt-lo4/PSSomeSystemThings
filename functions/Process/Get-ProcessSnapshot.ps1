@@ -1,0 +1,83 @@
+function Get-ProcessSnapshot {
+    <#
+    .SYNOPSIS
+        Captures the running processes of a host with owner and path, with remote support.
+
+    .DESCRIPTION
+        Returns a point-in-time snapshot of the running processes from Win32_Process: name,
+        pid, owning account (resolved via the GetOwner method), executable path and command
+        line. Complements the listening-ports view and is useful for diagnostic / forensic
+        snapshots.
+
+        Supports remote execution via -ComputerName / -Credential or an existing -Session.
+        When neither is supplied the local machine is queried.
+
+    .PARAMETER ComputerName
+        Remote computer name(s) to query.
+
+    .PARAMETER Credential
+        Credentials for remote execution.
+
+    .PARAMETER Session
+        Existing PSSession(s) for remote execution. Mutually exclusive with -ComputerName.
+
+    .OUTPUTS
+        [PSCustomObject[]] One object per process: Name, ProcessId, User, Path, CommandLine.
+
+    .EXAMPLE
+        Get-ProcessSnapshot -ComputerName SRV01 -Credential $cred
+
+    .NOTES
+        Author  : Loic Ade
+        Version : 1.0.0
+
+        Version History:
+        1.0.0 - Initial version
+    #>
+    [CmdletBinding()]
+    Param(
+        [Alias("Cn")]
+        [string[]]$ComputerName,
+
+        [pscredential]$Credential,
+
+        [System.Management.Automation.Runspaces.PSSession[]]$Session
+    )
+
+    Begin {
+        if ($Session -and $ComputerName) {
+            throw "Incompatible arguments : you can't use Session and ComputerName at the same time"
+        }
+        $oScriptBlock = {
+            # Owner is resolved in ONE bulk call (Get-Process -IncludeUserName) indexed by PID,
+            # rather than a per-process Win32_Process.GetOwner (which is far too slow on a host
+            # with hundreds of processes). -IncludeUserName needs elevation; if it is not
+            # available the owner column is simply left empty.
+            $hUser = @{}
+            try {
+                Get-Process -IncludeUserName -ErrorAction Stop | ForEach-Object { $hUser[[int]$_.Id] = $_.UserName }
+            } catch {}
+
+            Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+                [PSCustomObject][ordered]@{
+                    Name        = $_.Name
+                    ProcessId   = $_.ProcessId
+                    User        = $hUser[[int]$_.ProcessId]
+                    Path        = $_.ExecutablePath
+                    CommandLine = $_.CommandLine
+                }
+            } | Sort-Object Name, ProcessId
+        }
+    }
+    Process {
+        $hRemote = @{}
+        if ($Session) {
+            $hRemote.Session = $Session
+        } elseif ($ComputerName) {
+            $hRemote.ComputerName = $ComputerName
+            if ($Credential) { $hRemote.Credential = $Credential }
+        }
+        Invoke-Command @hRemote -ScriptBlock $oScriptBlock |
+            Select-Object -Property * -ExcludeProperty RunspaceId, PSComputerName, PSShowComputerName
+    }
+}

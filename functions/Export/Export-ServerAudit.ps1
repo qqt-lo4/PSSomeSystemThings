@@ -1,0 +1,778 @@
+﻿function Export-ServerAudit {
+    <#
+    .SYNOPSIS
+        Audits one or more Windows servers and exports an HTML report with one tab per server.
+
+    .DESCRIPTION
+        For each requested server, opens a single remote PSSession and collects a broad set of
+        system, security and diagnostic data (equally useful for a compliance audit, a
+        security review or troubleshooting), then renders one report tab per server with one
+        table per topic:
+
+            - System summary      : OS, build, install date, last boot, domain, model, IPv4.
+            - Network adapters    : IPv4 config, gateway and DNS servers per interface.
+            - Network routes      : IPv4 routing table (destination, next hop, metric).
+            - Disks / volumes     : per-volume size, free space and health.
+            - Hosts file          : active (non-comment) hosts file entries.
+            - Installed apps      : machine + user products (Get-InstalledPrograms -ProgramAndFeatures).
+            - Local users         : local accounts with disabled / never-expires flags.
+            - Local groups        : every local group with its members (who has admin / user access).
+            - Opened sessions     : logon sessions with user, logon type and start time.
+            - Shares              : SMB shares (including administrative shares C$/ADMIN$/IPC$) with
+                                    share + NTFS root permissions.
+            - Services            : services with state, start mode and the account they run as.
+            - Listening ports     : listening TCP/UDP endpoints with the owning process (attack surface).
+            - Process snapshot    : running processes with owner, path and command line.
+            - Startup items       : machine Run keys + common Startup folder entries.
+            - Scheduled tasks     : non-Microsoft scheduled tasks with run-as account and action.
+            - Roles & features    : installed Windows roles/features (servers only).
+            - Third-party drivers : non-Microsoft signed drivers (stability / kernel surface).
+            - Hotfixes            : installed updates (patch level evidence).
+            - Pending reboot      : reboot-pending signals (CBS / WU / file rename / rename).
+            - Windows Update      : notification level, WSUS, last search/install success.
+            - Time sync           : w32tm source, NTP servers, last sync and offset.
+            - Versions            : installed .NET Framework versions + PowerShell version.
+            - Password policy     : local password & lockout policy (secedit).
+            - User rights         : User Rights Assignment / privileges per account (secedit).
+            - Audit policy        : auditpol per-subcategory settings (logging configured).
+            - PowerShell logging  : ScriptBlock / Module / Transcription logging policy.
+            - Firewall            : per-profile state and default actions (Get-NetFirewallProfile).
+            - Firewall rules      : effective inbound Allow rules (active profiles only).
+            - RDP config          : Remote Desktop enabled / NLA / security layer / port.
+            - Security options    : UAC / LSA hardening values (EnableLUA, LmCompatibilityLevel, ...).
+            - SMB config          : SMBv1 / SMB signing / encryption (Get-SmbServerConfiguration).
+            - Defender            : antivirus posture (Get-MpComputerStatus).
+            - Defender excl.      : configured antivirus exclusions (Get-MpPreference).
+            - GPO result          : gpresult /h RSoP report embedded inline as an iframe.
+            - Security Center     : security products registered with Windows Security Center
+                                    (root\SecurityCenter2; client OS only, empty on Server).
+            - BitLocker           : per-volume encryption status (Get-BitLockerVolume).
+            - Certificates        : LocalMachine\My certificates with expiry.
+            - Trusted Root/CA     : Root + CA store certificates (unexpected trust anchors).
+            - Event log config    : Windows Logs + server-role logs - enabled, mode, size, count.
+            - Event entries       : the most recent N events per populated log (logging working).
+
+        Collection reuses shared module functions (Get-InstalledPrograms from PSSomeAppsThings;
+        Get-LocalUserAccount, Get-LocalGroupMembership, Get-EventLogConfiguration,
+        Get-EventLogEntry, Get-AuditPolicySetting from PSSomeSystemThings) so this exporter
+        only orchestrates and lays out the report.
+
+    .PARAMETER FolderPath
+        Local destination folder for the HTML report. Must exist.
+
+    .PARAMETER Servers
+        Server names (or FQDNs) to audit. One report tab is produced per reachable server.
+
+    .PARAMETER Credential
+        Credentials for the remote WinRM sessions. Omit to use the current user's context.
+
+    .PARAMETER MaxEventsPerLog
+        Maximum number of events retrieved per event log, most recent first. Default: 100.
+
+    .OUTPUTS
+        [System.IO.FileInfo] The generated HTML file.
+
+    .EXAMPLE
+        Export-ServerAudit -FolderPath "C:\Exports" -Servers @("FRPSCM01","FRPDC01") -Credential $cred
+
+    .NOTES
+        Author  : Loic Ade
+        Version : 1.4.0
+
+        Requires (must be loaded in the session): PSSomeWebUIThings (New-HTMLReport,
+        ConvertTo-HTMLSectionV2, ConvertTo-HTMLIFrameSection), PSSomeAppsThings
+        (Get-InstalledPrograms), PSSomeFileThings (Get-FileServerShares),
+        PSSomeActiveDirectoryThings (Get-W32TimeConfiguration, Resolve-ADSidName).
+
+        1.4.0 (2026-08-26) - Local Group Policy that gpresult omits: new "Administrative
+            Templates (Local GPO)" section (registry.pol decoded against the host's own
+            ADMX/ADML) and a full "Security Options" section (secedit [Registry Values]
+            named from the host's sceregvl.inf + MUI resources), replacing the earlier
+            UAC/LSA-only snapshot. Names resolve in English by default (CMMC), configurable,
+            with automatic English fallback - no hard-coded name tables.
+        1.3.1 (2026-08-21) - Share Access Detail 'members' column now classifies
+            each principal by AD objectClass (Resolve-ADObject): a user granted
+            directly reads "(user: ...)" instead of "not a group"; CREATOR OWNER
+            resolves to the folder owner (captured per share). Local-group member
+            names lose the redundant NetBIOS-domain prefix (see
+            Get-LocalGroupMembership 1.0.1).
+        1.3.0 (2026-08-20) - Cross-link processes, listening ports and
+            services by ProcessId (Add-ServiceProcessCorrelation, a separate
+            data step): Services gain a ProcessId column linking to the
+            owning process; Process Snapshot and Listening Ports gain a
+            Service column (owning service display names) linking to the
+            Services table; a port's ProcessId links to its process row
+            (Process Snapshot is now keyed on ProcessId). Requires the
+            New-HTMLReport update that makes numeric columns linkable and
+            scopes row navigation to the source tab (per-server PID reuse).
+            Shares now reuse the audit session and enable Get-FileServerShares
+            -IncludeRegistryShares / -IncludeWmiShares so configured shares
+            an account can't see via Get-SmbShare still surface (Source column).
+            A "Share Access Detail" table (Expand-SharePermissionDetail) is
+            added below Shares: one row per (share, principal) with its share
+            and NTFS rights side by side - the exact per-group access list -
+            plus a 'members' column (Add-SharePrincipalMembers) expanding each
+            principal's direct members (local groups from the collected local-
+            group data, domain groups via the AD module). The Shares NTFS
+            column is slimmed to principal names (ntfsPrincipals); the verbose
+            rights live in the detail table. Redundant columns are hidden
+            (server everywhere; path/source in the detail table).
+        1.2.1 (2026-07-08) - Base collection split into four sub-steps
+            (summary/services/features/hotfixes) so the inner bar advances
+            during the base phase; hotfixes now reads the CBS registry
+            hive instead of Win32_QuickFixEngineering because that WMI
+            provider can hang for tens of minutes on some servers. The
+            registry read returns in milliseconds and never hangs, at the
+            cost of leaving the Description / InstalledBy columns blank.
+        1.2.0 (2026-07-08) - Nested per-server progress bar (-Id 2) under the
+            outer server-loop bar (-Id 1) via Update-InnerProgress; each
+            collection step advances it so a slow server no longer looks frozen.
+        1.1.0 (2026-07-07) - Moved from the Export-CMMCItems project into PSSomeSystemThings
+            (the report is generic); wording de-CMMC-ised.
+        1.0.0 (2026-06-25) - Initial version
+    #>
+    [CmdletBinding()]
+    Param(
+        [Parameter(Mandatory)]
+        [string]$FolderPath,
+
+        [Parameter(Mandatory)]
+        [string[]]$Servers,
+
+        [PSCredential]$Credential,
+
+        [int]$MaxEventsPerLog = 100
+    )
+
+    Begin {
+        if (-not (Test-Path $FolderPath -PathType Container)) {
+            throw "Folder does not exist: $FolderPath"
+        }
+    }
+
+    Process {
+        $sTimestamp   = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
+        $sFileName    = "Export_Server_Audit_${sTimestamp}.html"
+        $sBaseName    = [System.IO.Path]::GetFileNameWithoutExtension($sFileName)
+        $sFilePath    = Join-Path $FolderPath $sFileName
+        $sCallerName  = "Exporting Server Audit"
+        $aWindowsLogs = @('Application', 'Security', 'Setup', 'System', 'ForwardedEvents')
+
+        # Per-server progress helper. Each collection step calls this to move a
+        # nested progress bar under the outer -Id 1 loop so a slow server does
+        # not look frozen. $script:iStep resets before each server; iStepTotal
+        # is the count of collection steps in the loop body - kept by hand.
+        $script:iStepTotal = 42
+        function Update-InnerProgress {
+            Param([string]$sLabel)
+            $script:iStep++
+            # Clamp to 100: a miscount (more steps than iStepTotal) must never throw on
+            # Write-Progress -PercentComplete, it should just peg the bar at full.
+            $iPct = if ($script:iStepTotal -gt 0) { [Math]::Min(100, [int](($script:iStep / $script:iStepTotal) * 100)) } else { 0 }
+            Write-Progress -Id 2 -ParentId 1 -Activity $sServer `
+                -Status "$sLabel ($($script:iStep)/$($script:iStepTotal))" `
+                -PercentComplete $iPct
+        }
+
+        # Base collection split into four scriptblocks (summary / services /
+        # features / hotfixes) so each runs as its own Update-InnerProgress
+        # step. Lumping them in a single Invoke-Command hid which piece was
+        # slow: Get-WindowsFeature and Win32_QuickFixEngineering can both
+        # take minutes on some servers, and the progress bar looked frozen.
+
+        $sbSummary = {
+            $os  = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+            $cs  = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+            $aIp = @((Get-CimInstance Win32_NetworkAdapterConfiguration -Filter "IPEnabled=True" -ErrorAction SilentlyContinue).IPAddress |
+                Where-Object { $_ -and $_ -notmatch ':' })
+            [PSCustomObject][ordered]@{
+                ComputerName      = $env:COMPUTERNAME
+                Domain            = $cs.Domain
+                OS                = $os.Caption
+                Version           = $os.Version
+                Build             = $os.BuildNumber
+                Architecture      = $os.OSArchitecture
+                InstallDate       = $os.InstallDate
+                LastBootUpTime    = $os.LastBootUpTime
+                Manufacturer      = $cs.Manufacturer
+                Model             = $cs.Model
+                LogicalProcessors = $cs.NumberOfLogicalProcessors
+                MemoryGB          = if ($cs.TotalPhysicalMemory) { [math]::Round($cs.TotalPhysicalMemory / 1GB, 1) } else { $null }
+                IPv4Addresses     = ($aIp -join ', ')
+            }
+        }
+
+        $sbServices = {
+            Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | ForEach-Object {
+                [PSCustomObject][ordered]@{
+                    Name        = $_.Name
+                    DisplayName = $_.DisplayName
+                    State       = $_.State
+                    StartMode   = $_.StartMode
+                    RunAs       = $_.StartName
+                    # ProcessId of the hosting process, or $null when the service
+                    # is stopped. Win32_Service reports 0 for a stopped service,
+                    # but PID 0 is a real row (System Idle Process) in the snapshot,
+                    # so a literal 0 would render as a misleading link to it -
+                    # null renders blank and links nowhere. Add-ServiceProcessCorrelation
+                    # already ignores PID <= 0 when joining by process.
+                    ProcessId   = if ($_.ProcessId -gt 0) { $_.ProcessId } else { $null }
+                    PathName    = $_.PathName
+                }
+            } | Sort-Object DisplayName
+        }
+
+        $sbFeatures = {
+            if (-not (Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue)) { return }
+            Get-WindowsFeature -ErrorAction SilentlyContinue |
+                Where-Object { $_.Installed } |
+                ForEach-Object {
+                    [PSCustomObject][ordered]@{
+                        Name        = $_.Name
+                        DisplayName = $_.DisplayName
+                        FeatureType = $_.FeatureType
+                    }
+                } | Sort-Object DisplayName
+        }
+
+        # Hotfixes read from the CBS (Component-Based Servicing) registry hive
+        # rather than Win32_QuickFixEngineering. The WMI provider is known to
+        # spin for tens of minutes - or hang outright - on some servers with
+        # a stuck CBS/WU worker, freezing the whole audit; the registry is a
+        # plain kernel-level enumeration that returns in milliseconds even on
+        # a server with thousands of packages, and "no updates installed"
+        # returns instantly. The trade-off: CBS packages don't expose the
+        # Description / InstalledBy fields that WMI synthesised, so those
+        # columns are left blank.
+        #
+        # CBS emits one subkey per (KB, component) so a single KB touching 20
+        # components appears 20 times; we dedupe on KB and keep the earliest
+        # InstallTime seen. InstallTime is stored as a split FILETIME
+        # (InstallTimeHigh/InstallTimeLow, each a UInt32) that reassembles to
+        # a 64-bit tick count.
+        $sbHotfixes = {
+            $sReg = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages'
+            if (-not (Test-Path $sReg)) { return }
+
+            $hByKb = @{}
+            foreach ($oKey in (Get-ChildItem $sReg -ErrorAction SilentlyContinue)) {
+                if ($oKey.PSChildName -notmatch '(?i)KB(\d+)') { continue }
+                $sKb = 'KB' + $matches[1]
+
+                $iHigh = $oKey.GetValue('InstallTimeHigh')
+                $iLow  = $oKey.GetValue('InstallTimeLow')
+                $dInst = $null
+                if ($null -ne $iHigh -and $null -ne $iLow) {
+                    try {
+                        $lFt = ([long][UInt32]$iHigh -shl 32) -bor [long][UInt32]$iLow
+                        $dInst = [DateTime]::FromFileTime($lFt)
+                    } catch {}
+                }
+
+                if (-not $hByKb.ContainsKey($sKb)) {
+                    $hByKb[$sKb] = $dInst
+                } elseif ($dInst -and (-not $hByKb[$sKb] -or $dInst -lt $hByKb[$sKb])) {
+                    $hByKb[$sKb] = $dInst
+                }
+            }
+
+            $hByKb.Keys | ForEach-Object {
+                [PSCustomObject][ordered]@{
+                    HotFixID    = $_
+                    Description = ''
+                    InstalledBy = ''
+                    InstalledOn = $hByKb[$_]
+                }
+            } | Sort-Object -Property @{ Expression = {
+                if ($_.InstalledOn) { $_.InstalledOn } else { [DateTime]::MinValue }
+            } } -Descending
+        }
+
+        # Collect everything first; build the section files in a single pass afterwards so
+        # the section ids stay globally unique and contiguous.
+        $aSpecs     = [System.Collections.Generic.List[object]]::new()
+        $aGpResults = [System.Collections.Generic.List[object]]::new()
+        $aTabs      = @()
+        $iServer    = 0
+
+        foreach ($sServer in $Servers) {
+            $iServer++
+            Write-Progress -Id 1 -Activity $sCallerName `
+                -Status "Auditing $sServer ($iServer/$($Servers.Count))..." `
+                -PercentComplete ([int](($iServer / [math]::Max($Servers.Count, 1)) * 100))
+            $script:iStep = 0
+
+            $hSessionParams = @{ ComputerName = $sServer; ErrorAction = 'Stop' }
+            if ($Credential) { $hSessionParams.Credential = $Credential }
+
+            $oSession = $null
+            try {
+                $oSession = New-PSSession @hSessionParams
+            } catch {
+                Write-Warning "$sCallerName : cannot open a session to '$sServer' - $($_.Exception.Message)"
+                $aTabs += $sServer
+                $aSpecs.Add(@{ Tab = $sServer; Title = 'Collection error'; Name = 'Server'
+                    Data = @([PSCustomObject]@{ Server = $sServer; Error = $_.Exception.Message }) })
+                continue
+            }
+
+            $aTabs += $sServer
+            try {
+                # --- Base info: summary / services / features / hotfixes ---
+                # Split into four Invoke-Command calls so each advances the
+                # inner progress bar independently: Get-WindowsFeature and
+                # Win32_QuickFixEngineering can each take minutes and would
+                # otherwise stall a single "base info" step with no feedback.
+                $oBase = [PSCustomObject]@{ Summary = $null; Services = @(); Features = @(); Hotfixes = @() }
+
+                Update-InnerProgress 'System summary'
+                try { $oBase.Summary = Invoke-Command -Session $oSession -ScriptBlock $sbSummary }
+                catch { Write-Warning "$sCallerName : '$sServer' system summary - $($_.Exception.Message)" }
+
+                if ($oBase.Summary)  { $aSpecs.Add(@{ Tab = $sServer; Title = 'System Summary';  Name = 'ComputerName'; Data = @($oBase.Summary) }) }
+
+                Update-InnerProgress 'Services'
+                try { $oBase.Services = @(Invoke-Command -Session $oSession -ScriptBlock $sbServices) }
+                catch { Write-Warning "$sCallerName : '$sServer' services - $($_.Exception.Message)" }
+
+                Update-InnerProgress 'Roles & Features'
+                try { $oBase.Features = @(Invoke-Command -Session $oSession -ScriptBlock $sbFeatures) }
+                catch { Write-Warning "$sCallerName : '$sServer' roles & features - $($_.Exception.Message)" }
+
+                Update-InnerProgress 'Hotfixes'
+                try { $oBase.Hotfixes = @(Invoke-Command -Session $oSession -ScriptBlock $sbHotfixes) }
+                catch { Write-Warning "$sCallerName : '$sServer' hotfixes - $($_.Exception.Message)" }
+
+                # --- Network adapters (reused module function) ---
+                Update-InnerProgress 'Network'
+                try {
+                    $aNet = @(Get-IPConfiguration -Session $oSession)
+                    if ($aNet.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Network Adapters'; Name = 'InterfaceName'; Data = $aNet }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' network - $($_.Exception.Message)" }
+
+                # --- Network routes (reused module function) ---
+                Update-InnerProgress 'Routes'
+                try {
+                    $aRoute = @(Get-NetworkRoute -Session $oSession)
+                    if ($aRoute.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Network Routes'; Name = 'Destination'; Data = $aRoute }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' routes - $($_.Exception.Message)" }
+
+                # --- Disks / volumes (reused module function) ---
+                Update-InnerProgress 'Volumes'
+                try {
+                    $aVol = @(Get-Volume -Session $oSession |
+                        Where-Object { $_.Size -gt 0 } |
+                        ForEach-Object {
+                            [PSCustomObject][ordered]@{
+                                DriveLetter  = $_.DriveLetter
+                                Label        = $_.FileSystemLabel
+                                FileSystem   = $_.FileSystem
+                                DriveType    = "$($_.DriveType)"
+                                SizeGB       = [math]::Round($_.Size / 1GB, 1)
+                                FreeGB       = [math]::Round($_.SizeRemaining / 1GB, 1)
+                                FreePercent  = if ($_.Size) { [math]::Round(($_.SizeRemaining / $_.Size) * 100, 1) } else { $null }
+                                HealthStatus = "$($_.HealthStatus)"
+                            }
+                        } | Sort-Object DriveLetter)
+                    if ($aVol.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Disks / Volumes'; Name = 'DriveLetter'; Data = $aVol }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' volumes - $($_.Exception.Message)" }
+
+                # --- Hosts file entries (reused module function; Hostnames array joined for display) ---
+                Update-InnerProgress 'Hosts file'
+                try {
+                    $aHostsFile = @(Get-HostsFileEntry -Session $oSession |
+                        Select-Object IPAddress, @{ Name = 'Hostnames'; Expression = { $_.Hostnames -join ', ' } })
+                    if ($aHostsFile.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Hosts File'; Name = 'IPAddress'; Data = $aHostsFile }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' hosts file - $($_.Exception.Message)" }
+
+                # --- Installed applications (reused module function) ---
+                Update-InnerProgress 'Apps'
+                try {
+                    $aApps = @(Get-InstalledPrograms -Session $oSession -ProgramAndFeatures |
+                        Select-Object Name, Version, Publisher, InstallDate, Scope |
+                        Sort-Object Name)
+                    if ($aApps.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Installed Applications'; Name = 'Name'; Data = $aApps }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' apps - $($_.Exception.Message)" }
+
+                # --- Local users / groups (reused module functions) ---
+                Update-InnerProgress 'Local users'
+                try {
+                    $aUsers = @(Get-LocalUserAccount -Session $oSession)
+                    if ($aUsers.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Local Users'; Name = 'Name'; Data = $aUsers }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' local users - $($_.Exception.Message)" }
+
+                # Reset first so a failed collection can't leak the previous
+                # server's groups into this server's share-principal resolution.
+                $aGroups = @()
+                Update-InnerProgress 'Local groups'
+                try {
+                    $aGroups = @(Get-LocalGroupMembership -Session $oSession)
+                    if ($aGroups.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Local Groups'; Name = 'Name'; Data = $aGroups }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' local groups - $($_.Exception.Message)" }
+
+                # --- Opened sessions / logged-on users (reused module function) ---
+                Update-InnerProgress 'Sessions'
+                try {
+                    $aSess = @(Get-OpenedSessions -Session $oSession |
+                        Select-Object Domain, Name, LogonType, AuthenticationPackage, StartTime, LogonId |
+                        Sort-Object LogonId -Unique)
+                    if ($aSess.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Opened Sessions'; Name = 'Name'; Data = $aSess }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' sessions - $($_.Exception.Message)" }
+
+                # --- Shares (reused module function: share-level + NTFS root permissions) ---
+                # Reuses the audit session. -IncludeRegistryShares / -IncludeWmiShares add
+                # permission-tolerant enumeration (LanmanServer registry + Win32_Share) merged
+                # with Get-SmbShare, so configured shares an account can't "see" via SMB still
+                # appear (with a Source column showing where each was found). -ExcludeSystem
+                # $false keeps the administrative shares (C$, ADMIN$, IPC$, ...) in the report.
+                Update-InnerProgress 'Shares'
+                try {
+                    $aShares = @(Get-FileServerShares -Session $oSession -IncludeNTFS -ExcludeSystem $false `
+                        -IncludeRegistryShares -IncludeWmiShares)
+                    if ($aShares.Count) {
+                        # Shares table: hide the per-server column (the whole tab is
+                        # this server) and the verbose full-rights NTFS column - the
+                        # lightweight ntfsPrincipals (names only) is shown instead,
+                        # with the rights broken out in the detail table below.
+                        $aSpecs.Add(@{ Tab = $sServer; Title = 'Shares'; Name = 'name'; Data = $aShares
+                            ColumnOrder = @('name', 'path', 'description', 'shareState', 'sharePermissions', 'ntfsPrincipals', 'source')
+                            Hidden = @('server', 'owner', 'ntfsPermissions') })
+                        # Per-(share, principal) access matrix below the Shares table:
+                        # exactly which group/user has which share + NTFS right.
+                        # path/source/server are dropped here (already in Shares).
+                        $aShareDetail = @(Expand-SharePermissionDetail -Share $aShares)
+                        if ($aShareDetail.Count) {
+                            # Resolve each principal's direct AD members (host-side,
+                            # best-effort) into a 'members' column so the detail also
+                            # answers "who is actually in that group".
+                            try { Add-SharePrincipalMembers -Detail $aShareDetail -LocalGroup $aGroups }
+                            catch { Write-Warning "$sCallerName : '$sServer' principal members - $($_.Exception.Message)" }
+                            $aSpecs.Add(@{ Tab = $sServer; Title = 'Share Access Detail'; Name = 'principal'
+                                Data = $aShareDetail
+                                ColumnOrder = @('share', 'principal', 'sharePermission', 'ntfsPermission', 'members')
+                                Hidden = @('server', 'path', 'source', 'owner')
+                                Sort = @('share', 'principal') })
+                        }
+                    }
+                } catch { Write-Warning "$sCallerName : '$sServer' shares - $($_.Exception.Message)" }
+
+                # --- Services / Roles & Features / Hotfixes ---
+                if ($oBase.Services -and @($oBase.Services).Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Services';         Name = 'DisplayName'; Data = @($oBase.Services); Linkable = @('ProcessId') }) }
+                if ($oBase.Features -and @($oBase.Features).Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Roles & Features'; Name = 'DisplayName'; Data = @($oBase.Features) }) }
+
+                # --- Third-party drivers (reused module function) ---
+                Update-InnerProgress 'Drivers'
+                try {
+                    $aDrv = @(Get-ThirdPartyDriver -Session $oSession)
+                    if ($aDrv.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Third-Party Drivers'; Name = 'Device'; Data = $aDrv; Sort = @('Provider', 'Device') }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' drivers - $($_.Exception.Message)" }
+                if ($oBase.Hotfixes -and @($oBase.Hotfixes).Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Hotfixes';         Name = 'HotFixID'; Data = @($oBase.Hotfixes); Sort = @(@{ InstalledOn = 'DESC' }) }) }
+
+                # --- Pending reboot (reused module function) ---
+                Update-InnerProgress 'Pending reboot'
+                try {
+                    $aReboot = @(Get-PendingReboot -Session $oSession)
+                    if ($aReboot.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Pending Reboot'; Name = 'RebootPending'; Data = $aReboot }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' pending reboot - $($_.Exception.Message)" }
+
+                # --- Windows Update configuration / status (reused module function) ---
+                Update-InnerProgress 'Windows update'
+                try {
+                    $aWu = @(Get-WindowsUpdateConfiguration -Session $oSession)
+                    if ($aWu.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Windows Update'; Name = 'NotificationLevel'; Data = $aWu }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' windows update - $($_.Exception.Message)" }
+
+                # --- Time synchronization (reused module function; opens its own connection) ---
+                Update-InnerProgress 'Time sync'
+                try {
+                    $hTimeParams = @{ ComputerName = $sServer }
+                    if ($Credential) { $hTimeParams.Credential = $Credential }
+                    $aTime = @(Get-W32TimeConfiguration @hTimeParams)
+                    if ($aTime.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Time Synchronization'; Name = 'CurrentSource'; Data = $aTime }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' time sync - $($_.Exception.Message)" }
+
+                # --- Framework & PowerShell versions (reused module functions) ---
+                Update-InnerProgress 'Versions'
+                try {
+                    $oDotNet = Get-DotNetVersions -Session $oSession
+                    if ($oDotNet) {
+                        try {
+                            $oPsv = Get-PSVersion -Session $oSession
+                            if ($oPsv -and $oPsv.PSVersion) { $oDotNet | Add-Member -NotePropertyName 'PowerShell' -NotePropertyValue "$($oPsv.PSVersion)" -Force }
+                        } catch {}
+                        $aSpecs.Add(@{ Tab = $sServer; Title = 'Framework & PowerShell Versions'; Name = 'PowerShell'; Data = @($oDotNet) })
+                    }
+                } catch { Write-Warning "$sCallerName : '$sServer' versions - $($_.Exception.Message)" }
+
+                # --- Listening ports + process snapshot, correlated by PID ---
+                # Collect both, then cross-link them (and the services collected
+                # earlier) with Add-ServiceProcessCorrelation - a separate data
+                # step, so the report can hop port -> process (via PID) and
+                # port/process -> service. $aPorts/$aProc are reset each server
+                # so a failed collection can't leak the previous server's data
+                # into the correlation. The specs below only declare rendering
+                # and the clickable links (ProcessId -> Process Snapshot rows,
+                # whose Name property is the PID; Service -> Services rows).
+                Update-InnerProgress 'Listening ports'
+                $aPorts = @()
+                try { $aPorts = @(Get-ListeningPort -Session $oSession) }
+                catch { Write-Warning "$sCallerName : '$sServer' listening ports - $($_.Exception.Message)" }
+
+                Update-InnerProgress 'Processes'
+                $aProc = @()
+                try { $aProc = @(Get-ProcessSnapshot -Session $oSession) }
+                catch { Write-Warning "$sCallerName : '$sServer' processes - $($_.Exception.Message)" }
+
+                try {
+                    Add-ServiceProcessCorrelation -Process $aProc -ListeningPort $aPorts -Service @($oBase.Services)
+                } catch { Write-Warning "$sCallerName : '$sServer' service correlation - $($_.Exception.Message)" }
+
+                if ($aPorts.Count) {
+                    $aSpecs.Add(@{ Tab = $sServer; Title = 'Listening Ports'; Name = 'LocalPort'
+                        Data = $aPorts; Sort = @('Protocol', 'LocalPort')
+                        ColumnOrder = @('Protocol', 'LocalAddress', 'LocalPort', 'ProcessId', 'ProcessName', 'Service', 'ProcessPath')
+                        Linkable = @('ProcessId', 'Service') })
+                }
+                if ($aProc.Count) {
+                    $aSpecs.Add(@{ Tab = $sServer; Title = 'Process Snapshot'; Name = 'ProcessId'
+                        Data = $aProc
+                        ColumnOrder = @('Name', 'ProcessId', 'Service', 'User', 'Path', 'CommandLine')
+                        Linkable = @('Service') })
+                }
+
+                # --- Startup items (reused module function) ---
+                Update-InnerProgress 'Startup items'
+                try {
+                    $aStartup = @(Get-StartupItem -Session $oSession)
+                    if ($aStartup.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Startup Items'; Name = 'Name'; Data = $aStartup }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' startup items - $($_.Exception.Message)" }
+
+                # --- Scheduled tasks, non-Microsoft (reused module function) ---
+                Update-InnerProgress 'Scheduled tasks'
+                try {
+                    $aTasks = @(Get-NonMicrosoftScheduledTask -Session $oSession)
+                    if ($aTasks.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Scheduled Tasks'; Name = 'TaskName'; Data = $aTasks }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' scheduled tasks - $($_.Exception.Message)" }
+
+                # --- Local password & lockout policy (reused module function) ---
+                Update-InnerProgress 'Password policy'
+                try {
+                    $aPwd = @(Get-LocalPasswordPolicy -Session $oSession)
+                    if ($aPwd.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Local Password Policy'; Name = 'MinimumPasswordLength'; Data = $aPwd }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' password policy - $($_.Exception.Message)" }
+
+                # --- User Rights Assignment (reused module function; Accounts array joined) ---
+                Update-InnerProgress 'User rights'
+                try {
+                    $aUra = @(Get-UserRightsAssignment -Session $oSession |
+                        Select-Object Privilege, @{ Name = 'Accounts'; Expression = { $_.Accounts -join '; ' } })
+                    if ($aUra.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'User Rights Assignment'; Name = 'Privilege'; Data = $aUra }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' user rights - $($_.Exception.Message)" }
+
+                # --- Audit policy (reused module function) ---
+                Update-InnerProgress 'Audit policy'
+                try {
+                    $aAudit = @(Get-AuditPolicySetting -Session $oSession)
+                    if ($aAudit.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Audit Policy'; Name = 'Subcategory'; Data = $aAudit }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' audit policy - $($_.Exception.Message)" }
+
+                # --- PowerShell logging configuration (reused module function) ---
+                Update-InnerProgress 'Powershell logging'
+                try {
+                    $aPsLog = @(Get-PowerShellLoggingConfiguration -Session $oSession)
+                    if ($aPsLog.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'PowerShell Logging'; Name = 'ScriptBlockLogging'; Data = $aPsLog }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' powershell logging - $($_.Exception.Message)" }
+
+                # --- Security posture: firewall / SMB / Defender / BitLocker / certificates ---
+                Update-InnerProgress 'Firewall'
+                try {
+                    $aFw = @(Get-FirewallProfileStatus -Session $oSession)
+                    if ($aFw.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Firewall Profiles'; Name = 'Profile'; Data = $aFw }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' firewall - $($_.Exception.Message)" }
+
+                # Inbound Allow rules of the effective (enabled + adapter-bound) profiles only.
+                Update-InnerProgress 'Firewall rules'
+                try {
+                    $aFwRules = @(Get-FirewallRule -Session $oSession -ActiveProfilesOnly)
+                    if ($aFwRules.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Firewall Rules (inbound allow)'; Name = 'DisplayName'; Data = $aFwRules }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' firewall rules - $($_.Exception.Message)" }
+
+                Update-InnerProgress 'RDP'
+                try {
+                    $aRdp = @(Get-RDPConfiguration -Session $oSession)
+                    if ($aRdp.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'RDP Configuration'; Name = 'RDPEnabled'; Data = $aRdp }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' RDP - $($_.Exception.Message)" }
+
+                # Security Options - the full local policy (secedit [Registry Values]), with each
+                # option named dynamically from the host's own sceregvl.inf + MUI resources
+                # (no hard-coded table). Supersedes the earlier UAC/LSA-only registry snapshot.
+                Update-InnerProgress 'Security options'
+                try {
+                    $aSecOpt = @(Get-LocalSecurityOption -Session $oSession)
+                    if ($aSecOpt.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Security Options'; Name = 'Option'; Data = $aSecOpt; Sort = @('Option') }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' security options - $($_.Exception.Message)" }
+
+                # Local GPO Administrative Templates - registry.pol (Machine + User) decoded against
+                # the host's ADMX/ADML catalog. This is the local policy that gpresult often omits.
+                Update-InnerProgress 'Administrative templates'
+                try {
+                    $aAdmTpl = @(Get-LocalAdministrativeTemplate -Session $oSession)
+                    if ($aAdmTpl.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Administrative Templates (Local GPO)'; Name = 'Policy'; Data = $aAdmTpl; Sort = @('Scope', 'Policy') }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' administrative templates - $($_.Exception.Message)" }
+
+                Update-InnerProgress 'SMB config'
+                try {
+                    $aSmb = @(Get-SmbServerSecurityConfiguration -Session $oSession)
+                    if ($aSmb.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'SMB Server Configuration'; Name = 'EnableSMB1Protocol'; Data = $aSmb }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' SMB config - $($_.Exception.Message)" }
+
+                Update-InnerProgress 'Defender'
+                try {
+                    $aDef = @(Get-DefenderStatus -Session $oSession)
+                    if ($aDef.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Windows Defender'; Name = 'AMServiceEnabled'; Data = $aDef }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' Defender - $($_.Exception.Message)" }
+
+                Update-InnerProgress 'Defender exclusions'
+                try {
+                    $aDefExcl = @(Get-DefenderExclusion -Session $oSession)
+                    if ($aDefExcl.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Defender Exclusions'; Name = 'Value'; Data = $aDefExcl; Sort = @('Type', 'Value') }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' Defender exclusions - $($_.Exception.Message)" }
+
+                # Windows Security Center (root\SecurityCenter2) - client OS only; empty on Server.
+                Update-InnerProgress 'Security center'
+                try {
+                    $aWsc = @(Get-SecurityCenterProduct -Session $oSession)
+                    if ($aWsc.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Windows Security Center'; Name = 'ProductName'; Data = $aWsc }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' security center - $($_.Exception.Message)" }
+
+                Update-InnerProgress 'BitLocker'
+                try {
+                    $aBl = @(Get-BitLockerStatus -Session $oSession)
+                    if ($aBl.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'BitLocker'; Name = 'MountPoint'; Data = $aBl }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' BitLocker - $($_.Exception.Message)" }
+
+                Update-InnerProgress 'Certificates'
+                try {
+                    $aCert = @(Get-MachineCertificate -Session $oSession)
+                    if ($aCert.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Machine Certificates'; Name = 'Subject'; Data = $aCert; Sort = @(@{ NotAfter = 'ASC' }) }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' certificates - $($_.Exception.Message)" }
+
+                # Trusted Root + intermediate CA stores (reuse Get-MachineCertificate -StoreName),
+                # tagged with their store, to spot an unexpected trust anchor.
+                Update-InnerProgress 'Trusted certs'
+                try {
+                    $aRootCa = @(
+                        @(Get-MachineCertificate -Session $oSession -StoreName Root | Select-Object @{ Name = 'Store'; Expression = { 'Root' } }, *) +
+                        @(Get-MachineCertificate -Session $oSession -StoreName CA   | Select-Object @{ Name = 'Store'; Expression = { 'CA' } }, *)
+                    )
+                    if ($aRootCa.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Trusted Root & CA Certificates'; Name = 'Subject'; Data = $aRootCa; Sort = @('Store', 'Subject') }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' trusted certs - $($_.Exception.Message)" }
+
+                # --- GPO result (gpresult /h) as an inline iframe section ---
+                # The HTML report is written to a sibling <basename>_items folder and embedded
+                # inline in this server's tab via an iframe section (not the tab-level
+                # ExternalSections mechanism, which would hide the other tables).
+                Update-InnerProgress 'Gpresult'
+                try {
+                    $sGpHtml = Get-GPResultHtml -Session $oSession
+                    if ($sGpHtml) {
+                        $sGpFile = 'gpresult_' + ($sServer -replace '[^\w\-]', '_').ToLower() + '.html'
+                        $aGpResults.Add([PSCustomObject]@{ FileName = $sGpFile; Html = $sGpHtml })
+                        $aSpecs.Add(@{ Tab = $sServer; Title = 'GPO Result (gpresult)'; IFrameSrc = "${sBaseName}_items/$sGpFile" })
+                    }
+                } catch { Write-Warning "$sCallerName : '$sServer' gpresult - $($_.Exception.Message)" }
+
+                # --- Event log configuration (reused module function) ---
+                Update-InnerProgress 'Event log config'
+                try {
+                    $aLogCfg = @(Get-EventLogConfiguration -Session $oSession -WindowsLogs $aWindowsLogs)
+                    if ($aLogCfg.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Event Log Configuration'; Name = 'LogName'; Data = $aLogCfg }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' event log config - $($_.Exception.Message)" }
+
+                # --- Event entries: one table per populated log, newest first ---
+                Update-InnerProgress 'Events'
+                try {
+                    $aEvents = @(Get-EventLogEntry -Session $oSession -WindowsLogs $aWindowsLogs -MaxEventsPerLog $MaxEventsPerLog)
+                    if ($aEvents.Count) {
+                        $aGrouped = $aEvents | Group-Object LogName
+                        $aOrdered = $aGrouped | Sort-Object @{ Expression = { $_.Name -notin $aWindowsLogs } }, Name
+                        foreach ($oGroup in $aOrdered) {
+                            $aSpecs.Add(@{
+                                Tab = $sServer; Title = "Events - $($oGroup.Name)"; Name = 'TimeCreated'
+                                Data = @($oGroup.Group); NoSort = $true
+                            })
+                        }
+                    }
+                } catch { Write-Warning "$sCallerName : '$sServer' events - $($_.Exception.Message)" }
+
+                Write-Host "Server audit: '$sServer' collected." -ForegroundColor Cyan
+            } finally {
+                Remove-PSSession -Session $oSession -ErrorAction SilentlyContinue
+                Write-Progress -Id 2 -ParentId 1 -Activity $sServer -Completed
+            }
+        }
+
+        if ($aSpecs.Count -eq 0) {
+            Write-Warning "$sCallerName : no data collected from any server, skipping report generation."
+            return
+        }
+
+        # ===== Persist gpresult HTML into the sibling _items folder =====
+        # Written with a UTF-8 BOM so the browser detects the encoding of the
+        # (originally UTF-16) gpresult output correctly inside the iframe.
+        if ($aGpResults.Count -gt 0) {
+            $sItemsFolder = Join-Path $FolderPath "${sBaseName}_items"
+            if (-not (Test-Path $sItemsFolder)) { New-Item -ItemType Directory -Path $sItemsFolder -Force | Out-Null }
+            $oUtf8Bom = New-Object System.Text.UTF8Encoding($true)
+            foreach ($oGp in $aGpResults) {
+                [System.IO.File]::WriteAllText((Join-Path $sItemsFolder $oGp.FileName), $oGp.Html, $oUtf8Bom)
+            }
+        }
+
+        # ===== Build section files (single contiguous id sequence) =====
+        Write-Progress -Id 1 -Activity $sCallerName -Status "Building report sections..." -PercentComplete 99
+        $aSectionFiles = @()
+        $iTotal        = 0
+        $iSec          = 0
+        foreach ($hSpec in $aSpecs) {
+            # gpresult (and any future embedded HTML) is an iframe section, not a data table.
+            if ($hSpec.IFrameSrc) {
+                $aSectionFiles += ConvertTo-HTMLIFrameSection -Title $hSpec.Title -Id "sec_$iSec" `
+                    -Tab $hSpec.Tab -Src $hSpec.IFrameSrc
+                $iSec++
+                continue
+            }
+            $hParams = @{
+                Title            = $hSpec.Title
+                Id               = "sec_$iSec"
+                Tab              = $hSpec.Tab
+                Data             = @($hSpec.Data)
+                NameProperty     = $hSpec.Name
+                DetectAllColumns = $true
+            }
+            if ($hSpec.Sort)        { $hParams.SortProperty    = $hSpec.Sort }
+            if ($hSpec.NoSort)      { $hParams.NoSort          = $true }
+            if ($hSpec.ColumnOrder) { $hParams.ColumnOrder     = $hSpec.ColumnOrder }
+            if ($hSpec.Linkable)    { $hParams.LinkableColumns = $hSpec.Linkable }
+            if ($hSpec.Hidden)      { $hParams.HiddenCols      = $hSpec.Hidden }
+            $aSectionFiles += ConvertTo-HTMLSectionV2 @hParams
+            $iTotal += @($hSpec.Data).Count
+            $iSec++
+        }
+
+        # ===== Generate report =====
+        $oReport = New-HTMLReport -Title "Server Audit - $sTimestamp" `
+            -Brand "Server Audit" `
+            -DeviceInfo "$($aTabs.Count) server(s)" `
+            -SectionFiles $aSectionFiles `
+            -Tabs $aTabs `
+            -AccentColor "#3949ab" `
+            -FilePath $sFilePath `
+            -ObjectCount $iTotal
+
+        Write-Progress -Id 1 -Activity $sCallerName -Completed
+        Write-Host "Server audit exported: $sFilePath ($iTotal objects across $($aTabs.Count) server tab(s))" -ForegroundColor Green
+
+        return $oReport
+    }
+}
