@@ -615,6 +615,7 @@
         $aSpecs     = [System.Collections.Generic.List[object]]::new()
         $aGpResults = [System.Collections.Generic.List[object]]::new()
         $aTabs      = @()
+        $aSummary   = [System.Collections.Generic.List[object]]::new()
         $iServer    = 0
 
         foreach ($sServer in $Servers) {
@@ -633,6 +634,7 @@
             } catch {
                 Write-Warning "$sCallerName : cannot open a session to '$sServer' - $($_.Exception.Message)"
                 $aTabs += $sServer
+                $aSummary.Add([PSCustomObject][ordered]@{ Server = $sServer; Result = 'Error'; Details = "Cannot open a session: $($_.Exception.Message)" })
                 $aSpecs.Add(@{ Tab = $sServer; Title = 'Collection error'; Name = 'Server'
                     Data = @([PSCustomObject]@{ Server = $sServer; Error = $_.Exception.Message }) })
                 continue
@@ -890,7 +892,7 @@
                 if ($aProc.Count) {
                     $aSpecs.Add(@{ Tab = $sServer; Title = 'Process Snapshot'; Name = 'ProcessId'
                         Data = $aProc
-                        ColumnOrder = @('Name', 'ProcessId', 'Service', 'User', 'Path', 'CommandLine')
+                        ColumnOrder = @('Name', 'ProcessId', 'ParentName', 'ParentProcessId', 'Service', 'User', 'Path', 'CommandLine')
                         Linkable = @('Service') })
                 }
 
@@ -1082,6 +1084,14 @@
                     ColumnOrder = @('Check', 'Status', 'Applicable', 'Severity', 'Details', 'Description', 'Remediation')
                     NoSort = $true })
                 $iNonCompliant = @($aCompliance | Where-Object { $_.Status -eq 'Non-compliant' }).Count
+                $aProblem = @($aCompliance | Where-Object { $_.Status -ne 'Compliant' })
+                $sResult = if ($iNonCompliant) { 'Non-compliant' }
+                    elseif (@($aCompliance | Where-Object { $_.Status -eq 'Error' }).Count) { 'Error' }
+                    elseif (@($aCompliance | Where-Object { $_.Status -eq 'Unknown' }).Count) { 'Unknown' }
+                    else { 'Compliant' }
+                $sDetails = if ($aProblem.Count) { ($aProblem | ForEach-Object { "$($_.Check) [$($_.Status)] : $($_.Details)" }) -join "`n" }
+                    else { ($aCompliance | ForEach-Object { "$($_.Check) : $($_.Details)" }) -join "`n" }
+                $aSummary.Add([PSCustomObject][ordered]@{ Server = $sServer; Result = $sResult; Details = $sDetails })
                 Write-Host "Server audit: '$sServer' compliance - $iNonCompliant non-compliant check(s) out of $($aCompliance.Count)." -ForegroundColor Cyan
             }
         }
@@ -1089,6 +1099,14 @@
         if ($aSpecs.Count -eq 0) {
             Write-Warning "$sCallerName : no data collected from any server, skipping report generation."
             return
+        }
+
+        # Summary tab (first): one row per server with the overall compliance result.
+        if ($aSummary.Count) {
+            $sSummaryTab = 'Summary'
+            $aTabs = @($sSummaryTab) + @($aTabs)
+            $aSpecs.Insert(0, @{ Tab = $sSummaryTab; Title = 'Compliance summary'; Name = 'Server'; Data = @($aSummary)
+                ColumnOrder = @('Server', 'Result', 'Details'); NoSort = $true })
         }
 
         # ===== Persist gpresult HTML into the sibling _items folder =====

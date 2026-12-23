@@ -5,8 +5,8 @@ function Get-ProcessSnapshot {
 
     .DESCRIPTION
         Returns a point-in-time snapshot of the running processes from Win32_Process: name,
-        pid, owning account (resolved via the GetOwner method), executable path and command
-        line. Complements the listening-ports view and is useful for diagnostic / forensic
+        pid, parent pid and parent name, owning account (resolved via Get-Process), executable
+        path and command line. Complements the listening-ports view and is useful for diagnostic / forensic
         snapshots.
 
         Supports remote execution via -ComputerName / -Credential or an existing -Session.
@@ -22,7 +22,7 @@ function Get-ProcessSnapshot {
         Existing PSSession(s) for remote execution. Mutually exclusive with -ComputerName.
 
     .OUTPUTS
-        [PSCustomObject[]] One object per process: Name, ProcessId, User, Path, CommandLine.
+        [PSCustomObject[]] One object per process: Name, ProcessId, ParentProcessId, ParentName, User, Path, CommandLine.
 
     .EXAMPLE
         Get-ProcessSnapshot -ComputerName SRV01 -Credential $cred
@@ -58,10 +58,16 @@ function Get-ProcessSnapshot {
                 Get-Process -IncludeUserName -ErrorAction Stop | ForEach-Object { $hUser[[int]$_.Id] = $_.UserName }
             } catch {}
 
-            Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+            $aProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+            $hName = @{}
+            foreach ($oP in $aProcs) { $hName[[int]$oP.ProcessId] = $oP.Name }
+
+            $aProcs | ForEach-Object {
                 [PSCustomObject][ordered]@{
                     Name        = $_.Name
                     ProcessId   = $_.ProcessId
+                    ParentProcessId = $_.ParentProcessId
+                    ParentName  = $hName[[int]$_.ParentProcessId]
                     User        = $hUser[[int]$_.ProcessId]
                     Path        = $_.ExecutablePath
                     CommandLine = $_.CommandLine
