@@ -71,6 +71,24 @@
         Maximum number of events retrieved per event log, most recent first. Default: 100.
         Only used with -EventEntries (or -All / no topic switch).
 
+    .PARAMETER Compliance
+        Hashtable of compliance checks evaluated, per server, on the collected data. Each key is
+        the check name; each value is either a scriptblock or a hashtable with a 'Test'
+        scriptblock plus optional 'Description', 'Severity', 'Remediation' and 'Requires'
+        (topic names the check needs; they are collected automatically).
+
+        The scriptblock receives the server's data as $Data (hashtable: topic name -> rows, for
+        example $Data.Hotfixes, $Data.IISSites) and the server name as $Server, and must
+        return a hashtable:
+            Applicable : $true  = the weakness applies to the server (non-compliant),
+                         $false = it does not apply (compliant), $null = unknown.
+            Details    : why - the failing condition, or the reason it does not apply.
+        A check that throws or returns something else is reported as 'Error'. Results appear in
+        a 'Compliance' section at the top of each server tab.
+
+        When -Compliance is used without any topic switch (and without -All), only the topics
+        required by the checks are collected.
+
     .PARAMETER All
         Collect every topic. This is also the behavior when no topic switch is specified.
 
@@ -213,6 +231,23 @@
     .EXAMPLE
         Export-ServerAudit -FolderPath "C:\Exports" -Servers "FRPDC01" -SystemSummary -Shares -Firewall -RDP
 
+    .EXAMPLE
+        $checks = @{
+            'IIS exposed' = @{
+                Requires = 'RolesFeatures', 'IISSites'
+                Severity = 'High'
+                Test     = {
+                    if ($Data.RolesFeatures.Name -notcontains 'Web-Server') {
+                        return @{ Applicable = $false; Details = 'IIS role not installed' }
+                    }
+                    $aActive = @($Data.IISSites | Where-Object { $_.State -like 'Started*' -and $_.Listening })
+                    if (-not $aActive) { return @{ Applicable = $false; Details = 'No IIS site is listening' } }
+                    @{ Applicable = $true; Details = "Listening: $(($aActive | ForEach-Object { "$($_.Site):$($_.Port)" }) -join ', ')" }
+                }
+            }
+        }
+        Export-ServerAudit -FolderPath "C:\Exports" -Servers "SRV01" -Compliance $checks
+
     .NOTES
         Author  : Loic Ade
         Version : 2.0.0
@@ -225,7 +260,9 @@
 
         2.0.0 - Modular: one switch per topic (see parameters). With no topic switch (or
             -All) everything is collected, as before. Includes the new -IISSites topic
-            (Get-IISSiteBinding): IIS sites, bindings and app pools.
+            (Get-IISSiteBinding): IIS sites, bindings and app pools. New -Compliance
+            parameter: per-server checks (scriptblocks) evaluated on the collected data,
+            each returning Applicable + Details, shown in a 'Compliance' section.
         1.4.0 (2026-08-26) - Local Group Policy that gpresult omits: new "Administrative
             Templates (Local GPO)" section (registry.pol decoded against the host's own
             ADMX/ADML) and a full "Security Options" section (secedit [Registry Values]
@@ -327,7 +364,9 @@
         [switch]$TrustedCertificates,
         [switch]$GPOResult,
         [switch]$EventLogConfig,
-        [switch]$EventEntries
+        [switch]$EventEntries,
+
+        [hashtable]$Compliance
     )
 
     Begin {
@@ -343,10 +382,47 @@
             'RDP','SecurityOptions','AdministrativeTemplates','SMB','Defender','DefenderExclusions',
             'SecurityCenter','BitLocker','Certificates','TrustedCertificates','GPOResult','EventLogConfig',
             'EventEntries')
-        $bSelectAll = $All.IsPresent -or -not ($aTopicNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
+        $bAnyTopic  = [bool]($aTopicNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
+        # With -Compliance alone, only the topics the checks require are collected (limited export).
+        $bSelectAll = $All.IsPresent -or (-not $bAnyTopic -and -not $Compliance)
         $hSel = @{}
         foreach ($sTopic in $aTopicNames) {
             $hSel[$sTopic] = $bSelectAll -or [bool]$PSBoundParameters[$sTopic]
+        }
+
+        # Validate the compliance checks and enable the topics they require.
+        if ($Compliance) {
+            foreach ($sCheck in $Compliance.Keys) {
+                $oCheck = $Compliance[$sCheck]
+                if ($oCheck -is [scriptblock]) { continue }
+                if ($oCheck -isnot [System.Collections.IDictionary] -or $oCheck.Test -isnot [scriptblock]) {
+                    throw "Compliance check '$sCheck' must be a scriptblock or a hashtable with a 'Test' scriptblock."
+                }
+                foreach ($sRequired in @($oCheck.Requires)) {
+                    if (-not $sRequired) { continue }
+                    if ($sRequired -notin $aTopicNames) { throw "Compliance check '$sCheck' requires unknown topic '$sRequired'." }
+                    $hSel[$sRequired] = $true
+                }
+            }
+        }
+
+        # Report section title -> topic name, used to hand the collected data to the compliance checks.
+        $hTitleTopic = @{
+            'System Summary' = 'SystemSummary'; 'Network Adapters' = 'NetworkAdapters'; 'Network Routes' = 'NetworkRoutes'
+            'Disks / Volumes' = 'Disks'; 'Hosts File' = 'HostsFile'; 'Installed Applications' = 'InstalledApps'
+            'Local Users' = 'LocalUsers'; 'Local Groups' = 'LocalGroups'; 'Opened Sessions' = 'Sessions'
+            'Shares' = 'Shares'; 'Services' = 'Services'; 'Listening Ports' = 'ListeningPorts'; 'Process Snapshot' = 'Processes'
+            'Startup Items' = 'StartupItems'; 'Scheduled Tasks' = 'ScheduledTasks'; 'Roles & Features' = 'RolesFeatures'
+            'Third-Party Drivers' = 'Drivers'; 'Hotfixes' = 'Hotfixes'; 'Pending Reboot' = 'PendingReboot'
+            'Windows Update' = 'WindowsUpdate'; 'Time Synchronization' = 'TimeSync'
+            'Framework & PowerShell Versions' = 'Versions'; 'IIS Sites & Bindings' = 'IISSites'
+            'Local Password Policy' = 'PasswordPolicy'; 'User Rights Assignment' = 'UserRights'; 'Audit Policy' = 'AuditPolicy'
+            'PowerShell Logging' = 'PowerShellLogging'; 'Firewall Profiles' = 'Firewall'
+            'Firewall Rules (inbound allow)' = 'FirewallRules'; 'RDP Configuration' = 'RDP'; 'Security Options' = 'SecurityOptions'
+            'Administrative Templates (Local GPO)' = 'AdministrativeTemplates'; 'SMB Server Configuration' = 'SMB'
+            'Windows Defender' = 'Defender'; 'Defender Exclusions' = 'DefenderExclusions'
+            'Windows Security Center' = 'SecurityCenter'; 'BitLocker' = 'BitLocker'; 'Machine Certificates' = 'Certificates'
+            'Trusted Root & CA Certificates' = 'TrustedCertificates'; 'Event Log Configuration' = 'EventLogConfig'
         }
         # Data other topics depend on, collected even when not reported themselves.
         $bNeedServices = $hSel.Services -or $hSel.ListeningPorts -or $hSel.Processes
@@ -375,6 +451,40 @@
             Write-Progress -Id 2 -ParentId 1 -Activity $sServer `
                 -Status "$sLabel ($($script:iStep)/$($script:iStepTotal))" `
                 -PercentComplete $iPct
+        }
+
+        # Runs one compliance check against a server's collected data. The check must return a
+        # hashtable: Applicable ($true = the weakness applies / non-compliant, $false = it does not,
+        # $null = unknown) and Details (why). Any failure becomes an 'Error' row, never an exception.
+        function Invoke-ComplianceCheck {
+            Param([string]$sName, $oCheck, [hashtable]$hData, [string]$sServer)
+            $sbTest = if ($oCheck -is [scriptblock]) { $oCheck } else { $oCheck.Test }
+            $hMeta  = if ($oCheck -is [System.Collections.IDictionary]) { $oCheck } else { @{} }
+            $sStatus = 'Error'; $sApplicable = 'Error'; $sDetails = $null
+            try {
+                $aVars = @((New-Object System.Management.Automation.PSVariable 'Data', $hData),
+                           (New-Object System.Management.Automation.PSVariable 'Server', $sServer))
+                $aOut  = @($sbTest.InvokeWithContext(@{}, $aVars, @($hData, $sServer)))
+                $hRes  = $aOut | Where-Object { $_ -is [System.Collections.IDictionary] } | Select-Object -Last 1
+                if (-not $hRes) { throw "the check must return a hashtable with 'Applicable' and 'Details'" }
+                $sDetails = $hRes['Details']
+                $bApp = $hRes['Applicable']
+                if ($bApp -eq $true -and $bApp -is [bool])      { $sStatus = 'Non-compliant'; $sApplicable = 'Yes' }
+                elseif ($bApp -eq $false -and $bApp -is [bool]) { $sStatus = 'Compliant';     $sApplicable = 'No' }
+                elseif ($null -eq $bApp)                        { $sStatus = 'Unknown';       $sApplicable = 'Unknown' }
+                else { throw "'Applicable' must be `$true, `$false or `$null" }
+            } catch {
+                $sDetails = "Check error: $($_.Exception.Message)"
+            }
+            [PSCustomObject][ordered]@{
+                Check       = $sName
+                Status      = $sStatus
+                Applicable  = $sApplicable
+                Severity    = $hMeta['Severity']
+                Details     = $sDetails
+                Description = $hMeta['Description']
+                Remediation = $hMeta['Remediation']
+            }
         }
 
         # Base collection split into four scriptblocks (summary / services /
@@ -520,6 +630,7 @@
             }
 
             $aTabs += $sServer
+            $iSpecStart = $aSpecs.Count
             try {
                 # --- Base info: summary / services / features / hotfixes ---
                 # Split into four Invoke-Command calls so each advances the
@@ -935,6 +1046,26 @@
             } finally {
                 Remove-PSSession -Session $oSession -ErrorAction SilentlyContinue
                 Write-Progress -Id 2 -ParentId 1 -Activity $sServer -Completed
+            }
+
+            # --- Compliance: evaluate the checks on this server's collected data ---
+            if ($Compliance -and $Compliance.Count) {
+                $hData = @{}
+                foreach ($sTopic in $aTopicNames) { if ($hSel[$sTopic]) { $hData[$sTopic] = @() } }
+                foreach ($hSpec in @($aSpecs | Where-Object { $_.Tab -eq $sServer -and $_.Data })) {
+                    $sTopic = $hTitleTopic[$hSpec.Title]
+                    if (-not $sTopic -and $hSpec.Title -like 'Events - *') { $sTopic = 'EventEntries' }
+                    if ($sTopic) { $hData[$sTopic] = @($hData[$sTopic]) + @($hSpec.Data) }
+                }
+                $aCompliance = @(foreach ($sCheck in ($Compliance.Keys | Sort-Object)) {
+                    Invoke-ComplianceCheck -sName $sCheck -oCheck $Compliance[$sCheck] -hData $hData -sServer $sServer
+                })
+                # Placed first in the server tab.
+                $aSpecs.Insert($iSpecStart, @{ Tab = $sServer; Title = 'Compliance'; Name = 'Check'; Data = $aCompliance
+                    ColumnOrder = @('Check', 'Status', 'Applicable', 'Severity', 'Details', 'Description', 'Remediation')
+                    NoSort = $true })
+                $iNonCompliant = @($aCompliance | Where-Object { $_.Status -eq 'Non-compliant' }).Count
+                Write-Host "Server audit: '$sServer' compliance - $iNonCompliant non-compliant check(s) out of $($aCompliance.Count)." -ForegroundColor Cyan
             }
         }
 
