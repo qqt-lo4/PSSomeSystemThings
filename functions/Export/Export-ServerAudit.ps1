@@ -32,6 +32,7 @@
             - Windows Update      : notification level, WSUS, last search/install success.
             - Time sync           : w32tm source, NTP servers, last sync and offset.
             - Versions            : installed .NET Framework versions + PowerShell version.
+            - IIS sites           : IIS sites + bindings (state, port, listener open, app pool runtime).
             - Password policy     : local password & lockout policy (secedit).
             - User rights         : User Rights Assignment / privileges per account (secedit).
             - Audit policy        : auditpol per-subcategory settings (logging configured).
@@ -68,6 +69,140 @@
 
     .PARAMETER MaxEventsPerLog
         Maximum number of events retrieved per event log, most recent first. Default: 100.
+        Only used with -EventEntries (or -All / no topic switch).
+
+    .PARAMETER All
+        Collect every topic. This is also the behavior when no topic switch is specified.
+
+    .PARAMETER SystemSummary
+        System summary (OS, build, install date, last boot, domain, model, IPv4).
+
+    .PARAMETER NetworkAdapters
+        Network adapters (IPv4 config, gateway, DNS).
+
+    .PARAMETER NetworkRoutes
+        IPv4 routing table.
+
+    .PARAMETER Disks
+        Disks / volumes (size, free space, health).
+
+    .PARAMETER HostsFile
+        Active hosts file entries.
+
+    .PARAMETER InstalledApps
+        Installed applications (machine + user).
+
+    .PARAMETER LocalUsers
+        Local user accounts.
+
+    .PARAMETER LocalGroups
+        Local groups with their members.
+
+    .PARAMETER Sessions
+        Opened logon sessions.
+
+    .PARAMETER Shares
+        SMB shares with share + NTFS permissions, plus the Share Access Detail table.
+        Also collects local groups internally (to resolve principals), without reporting them
+        unless -LocalGroups is set.
+
+    .PARAMETER Services
+        Services with state, start mode and run-as account.
+
+    .PARAMETER ListeningPorts
+        Listening TCP/UDP endpoints with the owning process.
+
+    .PARAMETER Processes
+        Process snapshot.
+
+    .PARAMETER StartupItems
+        Startup items (Run keys + Startup folders).
+
+    .PARAMETER ScheduledTasks
+        Non-Microsoft scheduled tasks.
+
+    .PARAMETER RolesFeatures
+        Installed Windows roles and features.
+
+    .PARAMETER Drivers
+        Third-party drivers.
+
+    .PARAMETER Hotfixes
+        Installed hotfixes.
+
+    .PARAMETER PendingReboot
+        Pending reboot signals.
+
+    .PARAMETER WindowsUpdate
+        Windows Update configuration and status.
+
+    .PARAMETER TimeSync
+        Time synchronization (w32tm).
+
+    .PARAMETER Versions
+        .NET Framework and PowerShell versions.
+
+    .PARAMETER IISSites
+        IIS sites and bindings (state, protocol, IP, port, host header, whether a listener is
+        really open, application pool runtime / identity, root path). Shows whether IIS actually
+        serves anything.
+
+    .PARAMETER PasswordPolicy
+        Local password and lockout policy.
+
+    .PARAMETER UserRights
+        User Rights Assignment.
+
+    .PARAMETER AuditPolicy
+        Audit policy (auditpol).
+
+    .PARAMETER PowerShellLogging
+        PowerShell logging policy.
+
+    .PARAMETER Firewall
+        Firewall profiles.
+
+    .PARAMETER FirewallRules
+        Effective inbound Allow rules.
+
+    .PARAMETER RDP
+        Remote Desktop configuration.
+
+    .PARAMETER SecurityOptions
+        Local security options (UAC / LSA hardening, ...).
+
+    .PARAMETER AdministrativeTemplates
+        Administrative Templates of the local GPO.
+
+    .PARAMETER SMB
+        SMB server security configuration.
+
+    .PARAMETER Defender
+        Windows Defender status.
+
+    .PARAMETER DefenderExclusions
+        Windows Defender exclusions.
+
+    .PARAMETER SecurityCenter
+        Windows Security Center products.
+
+    .PARAMETER BitLocker
+        BitLocker volume status.
+
+    .PARAMETER Certificates
+        LocalMachine\My certificates.
+
+    .PARAMETER TrustedCertificates
+        Trusted Root and CA store certificates.
+
+    .PARAMETER GPOResult
+        gpresult HTML report embedded in the tab.
+
+    .PARAMETER EventLogConfig
+        Event log configuration.
+
+    .PARAMETER EventEntries
+        Most recent events per populated log.
 
     .OUTPUTS
         [System.IO.FileInfo] The generated HTML file.
@@ -75,15 +210,22 @@
     .EXAMPLE
         Export-ServerAudit -FolderPath "C:\Exports" -Servers @("FRPSCM01","FRPDC01") -Credential $cred
 
+    .EXAMPLE
+        Export-ServerAudit -FolderPath "C:\Exports" -Servers "FRPDC01" -SystemSummary -Shares -Firewall -RDP
+
     .NOTES
         Author  : Loic Ade
-        Version : 1.4.0
+        Version : 2.0.0
 
         Requires (must be loaded in the session): PSSomeWebUIThings (New-HTMLReport,
         ConvertTo-HTMLSectionV2, ConvertTo-HTMLIFrameSection), PSSomeAppsThings
         (Get-InstalledPrograms), PSSomeFileThings (Get-FileServerShares),
-        PSSomeActiveDirectoryThings (Get-W32TimeConfiguration, Resolve-ADSidName).
+        PSSomeActiveDirectoryThings (Get-W32TimeConfiguration, Resolve-ADSidName),
+        PSSomeIISThings (Get-IISSiteBinding, only for -IISSites).
 
+        2.0.0 - Modular: one switch per topic (see parameters). With no topic switch (or
+            -All) everything is collected, as before. Includes the new -IISSites topic
+            (Get-IISSiteBinding): IIS sites, bindings and app pools.
         1.4.0 (2026-08-26) - Local Group Policy that gpresult omits: new "Administrative
             Templates (Local GPO)" section (registry.pol decoded against the host's own
             ADMX/ADML) and a full "Security Options" section (secedit [Registry Values]
@@ -141,13 +283,74 @@
 
         [PSCredential]$Credential,
 
-        [int]$MaxEventsPerLog = 100
+        [int]$MaxEventsPerLog = 100,
+
+        [switch]$All,
+        [switch]$SystemSummary,
+        [switch]$NetworkAdapters,
+        [switch]$NetworkRoutes,
+        [switch]$Disks,
+        [switch]$HostsFile,
+        [switch]$InstalledApps,
+        [switch]$LocalUsers,
+        [switch]$LocalGroups,
+        [switch]$Sessions,
+        [switch]$Shares,
+        [switch]$Services,
+        [switch]$ListeningPorts,
+        [switch]$Processes,
+        [switch]$StartupItems,
+        [switch]$ScheduledTasks,
+        [switch]$RolesFeatures,
+        [switch]$Drivers,
+        [switch]$Hotfixes,
+        [switch]$PendingReboot,
+        [switch]$WindowsUpdate,
+        [switch]$TimeSync,
+        [switch]$Versions,
+        [switch]$IISSites,
+        [switch]$PasswordPolicy,
+        [switch]$UserRights,
+        [switch]$AuditPolicy,
+        [switch]$PowerShellLogging,
+        [switch]$Firewall,
+        [switch]$FirewallRules,
+        [switch]$RDP,
+        [switch]$SecurityOptions,
+        [switch]$AdministrativeTemplates,
+        [switch]$SMB,
+        [switch]$Defender,
+        [switch]$DefenderExclusions,
+        [switch]$SecurityCenter,
+        [switch]$BitLocker,
+        [switch]$Certificates,
+        [switch]$TrustedCertificates,
+        [switch]$GPOResult,
+        [switch]$EventLogConfig,
+        [switch]$EventEntries
     )
 
     Begin {
         if (-not (Test-Path $FolderPath -PathType Container)) {
             throw "Folder does not exist: $FolderPath"
         }
+
+        # Topic selection: explicit switches, or everything when -All / no topic switch.
+        $aTopicNames = @('SystemSummary','NetworkAdapters','NetworkRoutes','Disks','HostsFile','InstalledApps',
+            'LocalUsers','LocalGroups','Sessions','Shares','Services','ListeningPorts','Processes','StartupItems',
+            'ScheduledTasks','RolesFeatures','Drivers','Hotfixes','PendingReboot','WindowsUpdate','TimeSync',
+            'Versions','IISSites','PasswordPolicy','UserRights','AuditPolicy','PowerShellLogging','Firewall','FirewallRules',
+            'RDP','SecurityOptions','AdministrativeTemplates','SMB','Defender','DefenderExclusions',
+            'SecurityCenter','BitLocker','Certificates','TrustedCertificates','GPOResult','EventLogConfig',
+            'EventEntries')
+        $bSelectAll = $All.IsPresent -or -not ($aTopicNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
+        $hSel = @{}
+        foreach ($sTopic in $aTopicNames) {
+            $hSel[$sTopic] = $bSelectAll -or [bool]$PSBoundParameters[$sTopic]
+        }
+        # Data other topics depend on, collected even when not reported themselves.
+        $bNeedServices = $hSel.Services -or $hSel.ListeningPorts -or $hSel.Processes
+        $bNeedGroups   = $hSel.LocalGroups -or $hSel.Shares
     }
 
     Process {
@@ -162,7 +365,7 @@
         # nested progress bar under the outer -Id 1 loop so a slow server does
         # not look frozen. $script:iStep resets before each server; iStepTotal
         # is the count of collection steps in the loop body - kept by hand.
-        $script:iStepTotal = 42
+        $script:iStepTotal = [Math]::Max(1, @($aTopicNames | Where-Object { $hSel[$_] }).Count)
         function Update-InnerProgress {
             Param([string]$sLabel)
             $script:iStep++
@@ -325,40 +528,48 @@
                 # otherwise stall a single "base info" step with no feedback.
                 $oBase = [PSCustomObject]@{ Summary = $null; Services = @(); Features = @(); Hotfixes = @() }
 
-                Update-InnerProgress 'System summary'
-                try { $oBase.Summary = Invoke-Command -Session $oSession -ScriptBlock $sbSummary }
-                catch { Write-Warning "$sCallerName : '$sServer' system summary - $($_.Exception.Message)" }
+                if ($hSel.SystemSummary) {
+                    Update-InnerProgress 'System summary'
+                    try { $oBase.Summary = Invoke-Command -Session $oSession -ScriptBlock $sbSummary }
+                    catch { Write-Warning "$sCallerName : '$sServer' system summary - $($_.Exception.Message)" }
+                }
 
                 if ($oBase.Summary)  { $aSpecs.Add(@{ Tab = $sServer; Title = 'System Summary';  Name = 'ComputerName'; Data = @($oBase.Summary) }) }
 
-                Update-InnerProgress 'Services'
-                try { $oBase.Services = @(Invoke-Command -Session $oSession -ScriptBlock $sbServices) }
-                catch { Write-Warning "$sCallerName : '$sServer' services - $($_.Exception.Message)" }
+                if ($bNeedServices) {
+                    Update-InnerProgress 'Services'
+                    try { $oBase.Services = @(Invoke-Command -Session $oSession -ScriptBlock $sbServices) }
+                    catch { Write-Warning "$sCallerName : '$sServer' services - $($_.Exception.Message)" }
+                }
 
-                Update-InnerProgress 'Roles & Features'
-                try { $oBase.Features = @(Invoke-Command -Session $oSession -ScriptBlock $sbFeatures) }
-                catch { Write-Warning "$sCallerName : '$sServer' roles & features - $($_.Exception.Message)" }
+                if ($hSel.RolesFeatures) {
+                    Update-InnerProgress 'Roles & Features'
+                    try { $oBase.Features = @(Invoke-Command -Session $oSession -ScriptBlock $sbFeatures) }
+                    catch { Write-Warning "$sCallerName : '$sServer' roles & features - $($_.Exception.Message)" }
+                }
 
-                Update-InnerProgress 'Hotfixes'
-                try { $oBase.Hotfixes = @(Invoke-Command -Session $oSession -ScriptBlock $sbHotfixes) }
-                catch { Write-Warning "$sCallerName : '$sServer' hotfixes - $($_.Exception.Message)" }
+                if ($hSel.Hotfixes) {
+                    Update-InnerProgress 'Hotfixes'
+                    try { $oBase.Hotfixes = @(Invoke-Command -Session $oSession -ScriptBlock $sbHotfixes) }
+                    catch { Write-Warning "$sCallerName : '$sServer' hotfixes - $($_.Exception.Message)" }
+                }
 
                 # --- Network adapters (reused module function) ---
-                Update-InnerProgress 'Network'
+                if ($hSel.NetworkAdapters) { Update-InnerProgress 'Network'
                 try {
                     $aNet = @(Get-IPConfiguration -Session $oSession)
                     if ($aNet.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Network Adapters'; Name = 'InterfaceName'; Data = $aNet }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' network - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' network - $($_.Exception.Message)" } }
 
                 # --- Network routes (reused module function) ---
-                Update-InnerProgress 'Routes'
+                if ($hSel.NetworkRoutes) { Update-InnerProgress 'Routes'
                 try {
                     $aRoute = @(Get-NetworkRoute -Session $oSession)
                     if ($aRoute.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Network Routes'; Name = 'Destination'; Data = $aRoute }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' routes - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' routes - $($_.Exception.Message)" } }
 
                 # --- Disks / volumes (reused module function) ---
-                Update-InnerProgress 'Volumes'
+                if ($hSel.Disks) { Update-InnerProgress 'Volumes'
                 try {
                     $aVol = @(Get-Volume -Session $oSession |
                         Where-Object { $_.Size -gt 0 } |
@@ -375,49 +586,49 @@
                             }
                         } | Sort-Object DriveLetter)
                     if ($aVol.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Disks / Volumes'; Name = 'DriveLetter'; Data = $aVol }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' volumes - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' volumes - $($_.Exception.Message)" } }
 
                 # --- Hosts file entries (reused module function; Hostnames array joined for display) ---
-                Update-InnerProgress 'Hosts file'
+                if ($hSel.HostsFile) { Update-InnerProgress 'Hosts file'
                 try {
                     $aHostsFile = @(Get-HostsFileEntry -Session $oSession |
                         Select-Object IPAddress, @{ Name = 'Hostnames'; Expression = { $_.Hostnames -join ', ' } })
                     if ($aHostsFile.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Hosts File'; Name = 'IPAddress'; Data = $aHostsFile }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' hosts file - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' hosts file - $($_.Exception.Message)" } }
 
                 # --- Installed applications (reused module function) ---
-                Update-InnerProgress 'Apps'
+                if ($hSel.InstalledApps) { Update-InnerProgress 'Apps'
                 try {
                     $aApps = @(Get-InstalledPrograms -Session $oSession -ProgramAndFeatures |
                         Select-Object Name, Version, Publisher, InstallDate, Scope |
                         Sort-Object Name)
                     if ($aApps.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Installed Applications'; Name = 'Name'; Data = $aApps }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' apps - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' apps - $($_.Exception.Message)" } }
 
                 # --- Local users / groups (reused module functions) ---
-                Update-InnerProgress 'Local users'
+                if ($hSel.LocalUsers) { Update-InnerProgress 'Local users'
                 try {
                     $aUsers = @(Get-LocalUserAccount -Session $oSession)
                     if ($aUsers.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Local Users'; Name = 'Name'; Data = $aUsers }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' local users - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' local users - $($_.Exception.Message)" } }
 
                 # Reset first so a failed collection can't leak the previous
                 # server's groups into this server's share-principal resolution.
                 $aGroups = @()
-                Update-InnerProgress 'Local groups'
+                if ($bNeedGroups) { Update-InnerProgress 'Local groups'
                 try {
                     $aGroups = @(Get-LocalGroupMembership -Session $oSession)
-                    if ($aGroups.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Local Groups'; Name = 'Name'; Data = $aGroups }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' local groups - $($_.Exception.Message)" }
+                    if ($hSel.LocalGroups -and $aGroups.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Local Groups'; Name = 'Name'; Data = $aGroups }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' local groups - $($_.Exception.Message)" } }
 
                 # --- Opened sessions / logged-on users (reused module function) ---
-                Update-InnerProgress 'Sessions'
+                if ($hSel.Sessions) { Update-InnerProgress 'Sessions'
                 try {
                     $aSess = @(Get-OpenedSessions -Session $oSession |
                         Select-Object Domain, Name, LogonType, AuthenticationPackage, StartTime, LogonId |
                         Sort-Object LogonId -Unique)
                     if ($aSess.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Opened Sessions'; Name = 'Name'; Data = $aSess }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' sessions - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' sessions - $($_.Exception.Message)" } }
 
                 # --- Shares (reused module function: share-level + NTFS root permissions) ---
                 # Reuses the audit session. -IncludeRegistryShares / -IncludeWmiShares add
@@ -425,7 +636,7 @@
                 # with Get-SmbShare, so configured shares an account can't "see" via SMB still
                 # appear (with a Source column showing where each was found). -ExcludeSystem
                 # $false keeps the administrative shares (C$, ADMIN$, IPC$, ...) in the report.
-                Update-InnerProgress 'Shares'
+                if ($hSel.Shares) { Update-InnerProgress 'Shares'
                 try {
                     $aShares = @(Get-FileServerShares -Session $oSession -IncludeNTFS -ExcludeSystem $false `
                         -IncludeRegistryShares -IncludeWmiShares)
@@ -454,45 +665,45 @@
                                 Sort = @('share', 'principal') })
                         }
                     }
-                } catch { Write-Warning "$sCallerName : '$sServer' shares - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' shares - $($_.Exception.Message)" } }
 
                 # --- Services / Roles & Features / Hotfixes ---
-                if ($oBase.Services -and @($oBase.Services).Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Services';         Name = 'DisplayName'; Data = @($oBase.Services); Linkable = @('ProcessId') }) }
+                if ($hSel.Services -and $oBase.Services -and @($oBase.Services).Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Services';         Name = 'DisplayName'; Data = @($oBase.Services); Linkable = @('ProcessId') }) }
                 if ($oBase.Features -and @($oBase.Features).Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Roles & Features'; Name = 'DisplayName'; Data = @($oBase.Features) }) }
 
                 # --- Third-party drivers (reused module function) ---
-                Update-InnerProgress 'Drivers'
+                if ($hSel.Drivers) { Update-InnerProgress 'Drivers'
                 try {
                     $aDrv = @(Get-ThirdPartyDriver -Session $oSession)
                     if ($aDrv.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Third-Party Drivers'; Name = 'Device'; Data = $aDrv; Sort = @('Provider', 'Device') }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' drivers - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' drivers - $($_.Exception.Message)" } }
                 if ($oBase.Hotfixes -and @($oBase.Hotfixes).Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Hotfixes';         Name = 'HotFixID'; Data = @($oBase.Hotfixes); Sort = @(@{ InstalledOn = 'DESC' }) }) }
 
                 # --- Pending reboot (reused module function) ---
-                Update-InnerProgress 'Pending reboot'
+                if ($hSel.PendingReboot) { Update-InnerProgress 'Pending reboot'
                 try {
                     $aReboot = @(Get-PendingReboot -Session $oSession)
                     if ($aReboot.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Pending Reboot'; Name = 'RebootPending'; Data = $aReboot }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' pending reboot - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' pending reboot - $($_.Exception.Message)" } }
 
                 # --- Windows Update configuration / status (reused module function) ---
-                Update-InnerProgress 'Windows update'
+                if ($hSel.WindowsUpdate) { Update-InnerProgress 'Windows update'
                 try {
                     $aWu = @(Get-WindowsUpdateConfiguration -Session $oSession)
                     if ($aWu.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Windows Update'; Name = 'NotificationLevel'; Data = $aWu }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' windows update - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' windows update - $($_.Exception.Message)" } }
 
                 # --- Time synchronization (reused module function; opens its own connection) ---
-                Update-InnerProgress 'Time sync'
+                if ($hSel.TimeSync) { Update-InnerProgress 'Time sync'
                 try {
                     $hTimeParams = @{ ComputerName = $sServer }
                     if ($Credential) { $hTimeParams.Credential = $Credential }
                     $aTime = @(Get-W32TimeConfiguration @hTimeParams)
                     if ($aTime.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Time Synchronization'; Name = 'CurrentSource'; Data = $aTime }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' time sync - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' time sync - $($_.Exception.Message)" } }
 
                 # --- Framework & PowerShell versions (reused module functions) ---
-                Update-InnerProgress 'Versions'
+                if ($hSel.Versions) { Update-InnerProgress 'Versions'
                 try {
                     $oDotNet = Get-DotNetVersions -Session $oSession
                     if ($oDotNet) {
@@ -502,7 +713,16 @@
                         } catch {}
                         $aSpecs.Add(@{ Tab = $sServer; Title = 'Framework & PowerShell Versions'; Name = 'PowerShell'; Data = @($oDotNet) })
                     }
-                } catch { Write-Warning "$sCallerName : '$sServer' versions - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' versions - $($_.Exception.Message)" } }
+
+                # --- IIS sites & bindings (reused module function; nothing returned when IIS is absent) ---
+                if ($hSel.IISSites) { Update-InnerProgress 'IIS sites'
+                try {
+                    $aIis = @(Get-IISSiteBinding -Session $oSession)
+                    if ($aIis.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'IIS Sites & Bindings'; Name = 'Site'; Data = $aIis
+                        ColumnOrder = @('Site', 'State', 'Protocol', 'IPAddress', 'Port', 'HostHeader', 'Listening', 'SslFlags', 'AppPool', 'RuntimeVersion', 'PipelineMode', 'AppPoolIdentity', 'PhysicalPath')
+                        Hidden = @('SiteId', 'BindingInformation', 'CertificateHash', 'Enable32Bit') }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' IIS sites - $($_.Exception.Message)" } }
 
                 # --- Listening ports + process snapshot, correlated by PID ---
                 # Collect both, then cross-link them (and the services collected
@@ -513,19 +733,25 @@
                 # into the correlation. The specs below only declare rendering
                 # and the clickable links (ProcessId -> Process Snapshot rows,
                 # whose Name property is the PID; Service -> Services rows).
-                Update-InnerProgress 'Listening ports'
                 $aPorts = @()
-                try { $aPorts = @(Get-ListeningPort -Session $oSession) }
-                catch { Write-Warning "$sCallerName : '$sServer' listening ports - $($_.Exception.Message)" }
+                if ($hSel.ListeningPorts) {
+                    Update-InnerProgress 'Listening ports'
+                    try { $aPorts = @(Get-ListeningPort -Session $oSession) }
+                    catch { Write-Warning "$sCallerName : '$sServer' listening ports - $($_.Exception.Message)" }
+                }
 
-                Update-InnerProgress 'Processes'
                 $aProc = @()
-                try { $aProc = @(Get-ProcessSnapshot -Session $oSession) }
-                catch { Write-Warning "$sCallerName : '$sServer' processes - $($_.Exception.Message)" }
+                if ($hSel.Processes) {
+                    Update-InnerProgress 'Processes'
+                    try { $aProc = @(Get-ProcessSnapshot -Session $oSession) }
+                    catch { Write-Warning "$sCallerName : '$sServer' processes - $($_.Exception.Message)" }
+                }
 
-                try {
-                    Add-ServiceProcessCorrelation -Process $aProc -ListeningPort $aPorts -Service @($oBase.Services)
-                } catch { Write-Warning "$sCallerName : '$sServer' service correlation - $($_.Exception.Message)" }
+                if ($hSel.ListeningPorts -or $hSel.Processes) {
+                    try {
+                        Add-ServiceProcessCorrelation -Process $aProc -ListeningPort $aPorts -Service @($oBase.Services)
+                    } catch { Write-Warning "$sCallerName : '$sServer' service correlation - $($_.Exception.Message)" }
+                }
 
                 if ($aPorts.Count) {
                     $aSpecs.Add(@{ Tab = $sServer; Title = 'Listening Ports'; Name = 'LocalPort'
@@ -541,138 +767,138 @@
                 }
 
                 # --- Startup items (reused module function) ---
-                Update-InnerProgress 'Startup items'
+                if ($hSel.StartupItems) { Update-InnerProgress 'Startup items'
                 try {
                     $aStartup = @(Get-StartupItem -Session $oSession)
                     if ($aStartup.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Startup Items'; Name = 'Name'; Data = $aStartup }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' startup items - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' startup items - $($_.Exception.Message)" } }
 
                 # --- Scheduled tasks, non-Microsoft (reused module function) ---
-                Update-InnerProgress 'Scheduled tasks'
+                if ($hSel.ScheduledTasks) { Update-InnerProgress 'Scheduled tasks'
                 try {
                     $aTasks = @(Get-NonMicrosoftScheduledTask -Session $oSession)
                     if ($aTasks.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Scheduled Tasks'; Name = 'TaskName'; Data = $aTasks }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' scheduled tasks - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' scheduled tasks - $($_.Exception.Message)" } }
 
                 # --- Local password & lockout policy (reused module function) ---
-                Update-InnerProgress 'Password policy'
+                if ($hSel.PasswordPolicy) { Update-InnerProgress 'Password policy'
                 try {
                     $aPwd = @(Get-LocalPasswordPolicy -Session $oSession)
                     if ($aPwd.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Local Password Policy'; Name = 'MinimumPasswordLength'; Data = $aPwd }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' password policy - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' password policy - $($_.Exception.Message)" } }
 
                 # --- User Rights Assignment (reused module function; Accounts array joined) ---
-                Update-InnerProgress 'User rights'
+                if ($hSel.UserRights) { Update-InnerProgress 'User rights'
                 try {
                     $aUra = @(Get-UserRightsAssignment -Session $oSession |
                         Select-Object Privilege, @{ Name = 'Accounts'; Expression = { $_.Accounts -join '; ' } })
                     if ($aUra.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'User Rights Assignment'; Name = 'Privilege'; Data = $aUra }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' user rights - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' user rights - $($_.Exception.Message)" } }
 
                 # --- Audit policy (reused module function) ---
-                Update-InnerProgress 'Audit policy'
+                if ($hSel.AuditPolicy) { Update-InnerProgress 'Audit policy'
                 try {
                     $aAudit = @(Get-AuditPolicySetting -Session $oSession)
                     if ($aAudit.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Audit Policy'; Name = 'Subcategory'; Data = $aAudit }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' audit policy - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' audit policy - $($_.Exception.Message)" } }
 
                 # --- PowerShell logging configuration (reused module function) ---
-                Update-InnerProgress 'Powershell logging'
+                if ($hSel.PowerShellLogging) { Update-InnerProgress 'Powershell logging'
                 try {
                     $aPsLog = @(Get-PowerShellLoggingConfiguration -Session $oSession)
                     if ($aPsLog.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'PowerShell Logging'; Name = 'ScriptBlockLogging'; Data = $aPsLog }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' powershell logging - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' powershell logging - $($_.Exception.Message)" } }
 
                 # --- Security posture: firewall / SMB / Defender / BitLocker / certificates ---
-                Update-InnerProgress 'Firewall'
+                if ($hSel.Firewall) { Update-InnerProgress 'Firewall'
                 try {
                     $aFw = @(Get-FirewallProfileStatus -Session $oSession)
                     if ($aFw.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Firewall Profiles'; Name = 'Profile'; Data = $aFw }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' firewall - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' firewall - $($_.Exception.Message)" } }
 
                 # Inbound Allow rules of the effective (enabled + adapter-bound) profiles only.
-                Update-InnerProgress 'Firewall rules'
+                if ($hSel.FirewallRules) { Update-InnerProgress 'Firewall rules'
                 try {
                     $aFwRules = @(Get-FirewallRule -Session $oSession -ActiveProfilesOnly)
                     if ($aFwRules.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Firewall Rules (inbound allow)'; Name = 'DisplayName'; Data = $aFwRules }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' firewall rules - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' firewall rules - $($_.Exception.Message)" } }
 
-                Update-InnerProgress 'RDP'
+                if ($hSel.RDP) { Update-InnerProgress 'RDP'
                 try {
                     $aRdp = @(Get-RDPConfiguration -Session $oSession)
                     if ($aRdp.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'RDP Configuration'; Name = 'RDPEnabled'; Data = $aRdp }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' RDP - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' RDP - $($_.Exception.Message)" } }
 
                 # Security Options - the full local policy (secedit [Registry Values]), with each
                 # option named dynamically from the host's own sceregvl.inf + MUI resources
                 # (no hard-coded table). Supersedes the earlier UAC/LSA-only registry snapshot.
-                Update-InnerProgress 'Security options'
+                if ($hSel.SecurityOptions) { Update-InnerProgress 'Security options'
                 try {
                     $aSecOpt = @(Get-LocalSecurityOption -Session $oSession)
                     if ($aSecOpt.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Security Options'; Name = 'Option'; Data = $aSecOpt; Sort = @('Option') }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' security options - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' security options - $($_.Exception.Message)" } }
 
                 # Local GPO Administrative Templates - registry.pol (Machine + User) decoded against
                 # the host's ADMX/ADML catalog. This is the local policy that gpresult often omits.
-                Update-InnerProgress 'Administrative templates'
+                if ($hSel.AdministrativeTemplates) { Update-InnerProgress 'Administrative templates'
                 try {
                     $aAdmTpl = @(Get-LocalAdministrativeTemplate -Session $oSession)
                     if ($aAdmTpl.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Administrative Templates (Local GPO)'; Name = 'Policy'; Data = $aAdmTpl; Sort = @('Scope', 'Policy') }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' administrative templates - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' administrative templates - $($_.Exception.Message)" } }
 
-                Update-InnerProgress 'SMB config'
+                if ($hSel.SMB) { Update-InnerProgress 'SMB config'
                 try {
                     $aSmb = @(Get-SmbServerSecurityConfiguration -Session $oSession)
                     if ($aSmb.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'SMB Server Configuration'; Name = 'EnableSMB1Protocol'; Data = $aSmb }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' SMB config - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' SMB config - $($_.Exception.Message)" } }
 
-                Update-InnerProgress 'Defender'
+                if ($hSel.Defender) { Update-InnerProgress 'Defender'
                 try {
                     $aDef = @(Get-DefenderStatus -Session $oSession)
                     if ($aDef.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Windows Defender'; Name = 'AMServiceEnabled'; Data = $aDef }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' Defender - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' Defender - $($_.Exception.Message)" } }
 
-                Update-InnerProgress 'Defender exclusions'
+                if ($hSel.DefenderExclusions) { Update-InnerProgress 'Defender exclusions'
                 try {
                     $aDefExcl = @(Get-DefenderExclusion -Session $oSession)
                     if ($aDefExcl.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Defender Exclusions'; Name = 'Value'; Data = $aDefExcl; Sort = @('Type', 'Value') }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' Defender exclusions - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' Defender exclusions - $($_.Exception.Message)" } }
 
                 # Windows Security Center (root\SecurityCenter2) - client OS only; empty on Server.
-                Update-InnerProgress 'Security center'
+                if ($hSel.SecurityCenter) { Update-InnerProgress 'Security center'
                 try {
                     $aWsc = @(Get-SecurityCenterProduct -Session $oSession)
                     if ($aWsc.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Windows Security Center'; Name = 'ProductName'; Data = $aWsc }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' security center - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' security center - $($_.Exception.Message)" } }
 
-                Update-InnerProgress 'BitLocker'
+                if ($hSel.BitLocker) { Update-InnerProgress 'BitLocker'
                 try {
                     $aBl = @(Get-BitLockerStatus -Session $oSession)
                     if ($aBl.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'BitLocker'; Name = 'MountPoint'; Data = $aBl }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' BitLocker - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' BitLocker - $($_.Exception.Message)" } }
 
-                Update-InnerProgress 'Certificates'
+                if ($hSel.Certificates) { Update-InnerProgress 'Certificates'
                 try {
                     $aCert = @(Get-MachineCertificate -Session $oSession)
                     if ($aCert.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Machine Certificates'; Name = 'Subject'; Data = $aCert; Sort = @(@{ NotAfter = 'ASC' }) }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' certificates - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' certificates - $($_.Exception.Message)" } }
 
                 # Trusted Root + intermediate CA stores (reuse Get-MachineCertificate -StoreName),
                 # tagged with their store, to spot an unexpected trust anchor.
-                Update-InnerProgress 'Trusted certs'
+                if ($hSel.TrustedCertificates) { Update-InnerProgress 'Trusted certs'
                 try {
                     $aRootCa = @(
                         @(Get-MachineCertificate -Session $oSession -StoreName Root | Select-Object @{ Name = 'Store'; Expression = { 'Root' } }, *) +
                         @(Get-MachineCertificate -Session $oSession -StoreName CA   | Select-Object @{ Name = 'Store'; Expression = { 'CA' } }, *)
                     )
                     if ($aRootCa.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Trusted Root & CA Certificates'; Name = 'Subject'; Data = $aRootCa; Sort = @('Store', 'Subject') }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' trusted certs - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' trusted certs - $($_.Exception.Message)" } }
 
                 # --- GPO result (gpresult /h) as an inline iframe section ---
                 # The HTML report is written to a sibling <basename>_items folder and embedded
                 # inline in this server's tab via an iframe section (not the tab-level
                 # ExternalSections mechanism, which would hide the other tables).
-                Update-InnerProgress 'Gpresult'
+                if ($hSel.GPOResult) { Update-InnerProgress 'Gpresult'
                 try {
                     $sGpHtml = Get-GPResultHtml -Session $oSession
                     if ($sGpHtml) {
@@ -680,17 +906,17 @@
                         $aGpResults.Add([PSCustomObject]@{ FileName = $sGpFile; Html = $sGpHtml })
                         $aSpecs.Add(@{ Tab = $sServer; Title = 'GPO Result (gpresult)'; IFrameSrc = "${sBaseName}_items/$sGpFile" })
                     }
-                } catch { Write-Warning "$sCallerName : '$sServer' gpresult - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' gpresult - $($_.Exception.Message)" } }
 
                 # --- Event log configuration (reused module function) ---
-                Update-InnerProgress 'Event log config'
+                if ($hSel.EventLogConfig) { Update-InnerProgress 'Event log config'
                 try {
                     $aLogCfg = @(Get-EventLogConfiguration -Session $oSession -WindowsLogs $aWindowsLogs)
                     if ($aLogCfg.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Event Log Configuration'; Name = 'LogName'; Data = $aLogCfg }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' event log config - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' event log config - $($_.Exception.Message)" } }
 
                 # --- Event entries: one table per populated log, newest first ---
-                Update-InnerProgress 'Events'
+                if ($hSel.EventEntries) { Update-InnerProgress 'Events'
                 try {
                     $aEvents = @(Get-EventLogEntry -Session $oSession -WindowsLogs $aWindowsLogs -MaxEventsPerLog $MaxEventsPerLog)
                     if ($aEvents.Count) {
@@ -703,7 +929,7 @@
                             })
                         }
                     }
-                } catch { Write-Warning "$sCallerName : '$sServer' events - $($_.Exception.Message)" }
+                } catch { Write-Warning "$sCallerName : '$sServer' events - $($_.Exception.Message)" } }
 
                 Write-Host "Server audit: '$sServer' collected." -ForegroundColor Cyan
             } finally {
