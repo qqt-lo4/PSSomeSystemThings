@@ -4,7 +4,9 @@ function Get-DotNetVersions {
         Retrieves installed .NET Framework versions
 
     .DESCRIPTION
-        Checks the registry for installed .NET Framework versions (1.0 through 4.8+).
+        Checks the registry for installed .NET Framework versions (1.0 through 4.8+), plus the
+        exact 4.x build: Release number, registry version and file versions of clr.dll,
+        System.Web.dll and mscorlib.dll (these reflect the .NET security patch level).
         Supports remote execution via ComputerName, Credential, or PSSession.
 
     .PARAMETER ComputerName
@@ -99,6 +101,20 @@ function Get-DotNetVersions {
     } else {
         "No 4.5 or later version detected";
     }
+    $sFileVersionScript = {
+        $sDir = Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319'
+        if (-not (Test-Path $sDir)) { $sDir = Join-Path $env:windir 'Microsoft.NET\Framework\v4.0.30319' }
+        $h = @{}
+        foreach ($sFile in 'clr.dll', 'System.Web.dll', 'mscorlib.dll') {
+            $sPath = Join-Path $sDir $sFile
+            $h[$sFile] = if (Test-Path $sPath) { (Get-Item $sPath).VersionInfo.ProductVersion } else { $null }
+        }
+        $h
+    }
+    $hIcm = @{ ScriptBlock = $sFileVersionScript }
+    if ($Session) { $hIcm.Session = $Session }
+    elseif ($ComputerName) { $hIcm.ComputerName = $ComputerName; if ($Credential) { $hIcm.Credential = $Credential } }
+    $hFiles = try { Invoke-Command @hIcm } catch { @{} }
     $result = [ordered]@{
         "1.0" = $dotnet10Installed
         "1.1" = $dotnet11Installed
@@ -109,6 +125,11 @@ function Get-DotNetVersions {
         "4.0 Full Profile" = $dotnet40FullInstalled
         "4.5+" = $dotnet45PlusInstalled
         "4.5+ version" = $dotnet45PlusVersion
+        "4.5+ release" = $(if ($dotnet45PlusInstalled) { [int]$dotnet40Full.Property.Release } else { $null })
+        "4.x registry version" = $(if ($dotnet40Full) { $dotnet40Full.Property.Version } else { $null })
+        "clr.dll version" = $hFiles['clr.dll']
+        "System.Web.dll version" = $hFiles['System.Web.dll']
+        "mscorlib.dll version" = $hFiles['mscorlib.dll']
     }
     return New-Object -TypeName psobject -Property $result
 }

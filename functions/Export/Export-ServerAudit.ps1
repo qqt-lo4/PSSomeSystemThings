@@ -165,6 +165,12 @@
         really open, application pool runtime / identity, root path). Shows whether IIS actually
         serves anything.
 
+    .PARAMETER IISApplications
+        IIS applications with maximum detail: pool, runtime, identity, server-side files
+        (aspx/ashx/asmx/svc...), bin DLLs, web.config (target framework, debug, auth), running
+        worker process, whether ASP.NET is loaded, last log write. Shows whether ASP.NET is
+        really used, not only installed.
+
     .PARAMETER PasswordPolicy
         Local password and lockout policy.
 
@@ -256,11 +262,13 @@
         ConvertTo-HTMLSectionV2, ConvertTo-HTMLIFrameSection), PSSomeAppsThings
         (Get-InstalledPrograms), PSSomeFileThings (Get-FileServerShares),
         PSSomeActiveDirectoryThings (Get-W32TimeConfiguration, Resolve-ADSidName),
-        PSSomeIISThings (Get-IISSiteBinding, only for -IISSites).
+        PSSomeIISThings (Get-IISSiteBinding / Get-IISApplication, only for -IISSites / -IISApplications).
 
         2.0.0 - Modular: one switch per topic (see parameters). With no topic switch (or
             -All) everything is collected, as before. Includes the new -IISSites topic
-            (Get-IISSiteBinding): IIS sites, bindings and app pools. New -Compliance
+            (Get-IISSiteBinding): IIS sites, bindings and app pools, and -IISApplications
+            (Get-IISApplication): applications, pools, content/web.config/worker/log
+            indicators of ASP.NET usage. New -Compliance
             parameter: per-server checks (scriptblocks) evaluated on the collected data,
             each returning Applicable + Details, shown in a 'Compliance' section.
         1.4.0 (2026-08-26) - Local Group Policy that gpresult omits: new "Administrative
@@ -346,6 +354,7 @@
         [switch]$TimeSync,
         [switch]$Versions,
         [switch]$IISSites,
+        [switch]$IISApplications,
         [switch]$PasswordPolicy,
         [switch]$UserRights,
         [switch]$AuditPolicy,
@@ -378,7 +387,7 @@
         $aTopicNames = @('SystemSummary','NetworkAdapters','NetworkRoutes','Disks','HostsFile','InstalledApps',
             'LocalUsers','LocalGroups','Sessions','Shares','Services','ListeningPorts','Processes','StartupItems',
             'ScheduledTasks','RolesFeatures','Drivers','Hotfixes','PendingReboot','WindowsUpdate','TimeSync',
-            'Versions','IISSites','PasswordPolicy','UserRights','AuditPolicy','PowerShellLogging','Firewall','FirewallRules',
+            'Versions','IISSites','IISApplications','PasswordPolicy','UserRights','AuditPolicy','PowerShellLogging','Firewall','FirewallRules',
             'RDP','SecurityOptions','AdministrativeTemplates','SMB','Defender','DefenderExclusions',
             'SecurityCenter','BitLocker','Certificates','TrustedCertificates','GPOResult','EventLogConfig',
             'EventEntries')
@@ -415,7 +424,7 @@
             'Startup Items' = 'StartupItems'; 'Scheduled Tasks' = 'ScheduledTasks'; 'Roles & Features' = 'RolesFeatures'
             'Third-Party Drivers' = 'Drivers'; 'Hotfixes' = 'Hotfixes'; 'Pending Reboot' = 'PendingReboot'
             'Windows Update' = 'WindowsUpdate'; 'Time Synchronization' = 'TimeSync'
-            'Framework & PowerShell Versions' = 'Versions'; 'IIS Sites & Bindings' = 'IISSites'
+            'Framework & PowerShell Versions' = 'Versions'; 'IIS Sites & Bindings' = 'IISSites'; 'IIS Applications' = 'IISApplications'
             'Local Password Policy' = 'PasswordPolicy'; 'User Rights Assignment' = 'UserRights'; 'Audit Policy' = 'AuditPolicy'
             'PowerShell Logging' = 'PowerShellLogging'; 'Firewall Profiles' = 'Firewall'
             'Firewall Rules (inbound allow)' = 'FirewallRules'; 'RDP Configuration' = 'RDP'; 'Security Options' = 'SecurityOptions'
@@ -834,6 +843,14 @@
                         ColumnOrder = @('Site', 'State', 'Protocol', 'IPAddress', 'Port', 'HostHeader', 'Listening', 'SslFlags', 'AppPool', 'RuntimeVersion', 'PipelineMode', 'AppPoolIdentity', 'PhysicalPath')
                         Hidden = @('SiteId', 'BindingInformation', 'CertificateHash', 'Enable32Bit') }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' IIS sites - $($_.Exception.Message)" } }
+
+                if ($hSel.IISApplications) { Update-InnerProgress 'IIS applications'
+                try {
+                    $aIisApp = @(Get-IISApplication -Session $oSession)
+                    if ($aIisApp.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'IIS Applications'; Name = 'Application'; Data = $aIisApp
+                        ColumnOrder = @('Application', 'SiteState', 'Bindings', 'AppPool', 'RuntimeVersion', 'PipelineMode', 'PoolIdentity', 'ServerSideFiles', 'HasBin', 'BinDllCount', 'HasGlobalAsax', 'TargetFramework', 'CompilationDebug', 'AuthenticationMode', 'WorkerProcessIds', 'AspNetLoaded', 'LastLogWrite', 'PhysicalPath')
+                        Hidden = @('SiteId', 'Site', 'Path') }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' IIS applications - $($_.Exception.Message)" } }
 
                 # --- Listening ports + process snapshot, correlated by PID ---
                 # Collect both, then cross-link them (and the services collected
