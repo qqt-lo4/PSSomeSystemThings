@@ -16,7 +16,8 @@ function Get-DotNetAssemblyCopy {
         Assembly name(s), with or without the .dll extension (e.g. 'System.Web', 'System.Web.Extensions').
 
     .PARAMETER ExtraPath
-        Additional folders searched recursively (e.g. IIS site roots). Not searched by default.
+        Additional folders searched recursively (4 levels deep), e.g. IIS site roots.
+        Not searched by default.
 
     .PARAMETER ComputerName
         Remote computer name to query.
@@ -60,7 +61,7 @@ function Get-DotNetAssemblyCopy {
             $aRoots.Add(@{ Location = 'GAC'; Path = "$sWin\assembly\GAC_*\$sBase\*\$sBase.dll"; Recurse = $false })
             foreach ($sExtra in $aExtra) { $aRoots.Add(@{ Location = 'Extra'; Path = $sExtra; Recurse = $true }) }
             foreach ($hRoot in $aRoots) {
-                $aFiles = if ($hRoot.Recurse) { Get-ChildItem -Path $hRoot.Path -Filter "$sBase.dll" -Recurse -File -ErrorAction SilentlyContinue }
+                $aFiles = if ($hRoot.Recurse) { Get-ChildItem -Path $hRoot.Path -Filter "$sBase.dll" -Recurse -Depth 4 -File -ErrorAction SilentlyContinue }
                           else { Get-ChildItem -Path $hRoot.Path -ErrorAction SilentlyContinue }
                 foreach ($oFile in @($aFiles)) {
                     $oVi = $oFile.VersionInfo

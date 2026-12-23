@@ -847,13 +847,6 @@
                     }
                 } catch { Write-Warning "$sCallerName : '$sServer' versions - $($_.Exception.Message)" } }
 
-                if ($hSel.AssemblyCopies) { Update-InnerProgress 'Assembly copies'
-                try {
-                    $aAsm = @(Get-DotNetAssemblyCopy -Name $AssemblyName -Session $oSession)
-                    if ($aAsm.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = '.NET Assembly Copies'; Name = 'Path'; Data = $aAsm
-                        ColumnOrder = @('Assembly', 'Version', 'Runtime', 'Location', 'LastWriteTime', 'Path') }) }
-                } catch { Write-Warning "$sCallerName : '$sServer' assembly copies - $($_.Exception.Message)" } }
-
                 # --- IIS sites & bindings (reused module function; nothing returned when IIS is absent) ---
                 if ($hSel.IISSites) { Update-InnerProgress 'IIS sites'
                 try {
@@ -863,6 +856,7 @@
                         Hidden = @('SiteId', 'BindingInformation', 'CertificateHash', 'Enable32Bit') }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' IIS sites - $($_.Exception.Message)" } }
 
+                $aIisApp = @()
                 if ($hSel.IISApplications) { Update-InnerProgress 'IIS applications'
                 try {
                     $aIisApp = @(Get-IISApplication -Session $oSession)
@@ -870,6 +864,18 @@
                         ColumnOrder = @('Application', 'SiteState', 'Bindings', 'AppPool', 'RuntimeVersion', 'PipelineMode', 'PoolIdentity', 'ServerSideFiles', 'HasBin', 'BinDllCount', 'HasGlobalAsax', 'TargetFramework', 'CompilationDebug', 'AuthenticationMode', 'WorkerProcessIds', 'AspNetLoaded', 'LastLogWrite', 'PhysicalPath')
                         Hidden = @('SiteId', 'Site', 'Path') }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' IIS applications - $($_.Exception.Message)" } }
+
+                # Assembly copies, including copies embedded in IIS application folders when those were collected.
+                if ($hSel.AssemblyCopies) { Update-InnerProgress 'Assembly copies'
+                try {
+                    $hAsm = @{ Name = $AssemblyName; Session = $oSession }
+                    if ($hSel.IISApplications -and $aIisApp) {
+                        $hAsm.ExtraPath = @($aIisApp | Where-Object { $_.PhysicalPath -and $_.PathExists } | ForEach-Object { $_.PhysicalPath } | Select-Object -Unique)
+                    }
+                    $aAsm = @(Get-DotNetAssemblyCopy @hAsm | Sort-Object Path -Unique)
+                    if ($aAsm.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = '.NET Assembly Copies'; Name = 'Path'; Data = $aAsm
+                        ColumnOrder = @('Assembly', 'Version', 'Runtime', 'Location', 'LastWriteTime', 'Path') }) }
+                } catch { Write-Warning "$sCallerName : '$sServer' assembly copies - $($_.Exception.Message)" } }
 
                 # --- Listening ports + process snapshot, correlated by PID ---
                 # Collect both, then cross-link them (and the services collected
