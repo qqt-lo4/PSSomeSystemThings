@@ -118,6 +118,28 @@ function Get-ProcessSnapshot {
                 $oF = if ($_.ExecutablePath) { $hFile[$_.ExecutablePath] }
                 $oVi = if ($oF -and $oF.Item) { $oF.Item.VersionInfo }
                 $oSig = if ($oF) { $oF.Sig }
+                # Computed outside the hashtable: 'key = if {}' without else is not parsed reliably by Windows PowerShell 5.1.
+                $sFileVersion = $null; $sProductVersion = $null; $sProductName = $null; $sCompany = $null; $sDescription = $null; $sOriginal = $null
+                if ($oVi) {
+                    $sFileVersion = '{0}.{1}.{2}.{3}' -f $oVi.FileMajorPart, $oVi.FileMinorPart, $oVi.FileBuildPart, $oVi.FilePrivatePart
+                    $sProductVersion = $oVi.ProductVersion; $sProductName = $oVi.ProductName; $sCompany = $oVi.CompanyName
+                    $sDescription = $oVi.FileDescription; $sOriginal = $oVi.OriginalFilename
+                }
+                $sSigStatus = $null; $sSigner = $null
+                if ($oSig) {
+                    $sSigStatus = "$($oSig.Status)"
+                    if ($oSig.SignerCertificate) { $sSigner = $oSig.SignerCertificate.Subject }
+                }
+                $sHash = $null; $sCreated = $null; $sModified = $null
+                if ($oF) {
+                    $sHash = $oF.Hash
+                    if ($oF.Item) {
+                        $sCreated = $oF.Item.CreationTime.ToString('yyyy-MM-dd HH:mm:ss')
+                        $sModified = $oF.Item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')
+                    }
+                }
+                $sStart = $null
+                if ($_.CreationDate) { $sStart = $_.CreationDate.ToString('yyyy-MM-dd HH:mm:ss') }
                 [PSCustomObject][ordered]@{
                     Name        = $_.Name
                     ProcessId   = $_.ProcessId
@@ -125,18 +147,18 @@ function Get-ProcessSnapshot {
                     ParentName  = $hName[[int]$_.ParentProcessId]
                     User        = $hUser[[int]$_.ProcessId]
                     Path        = $_.ExecutablePath
-                    FileVersion = if ($oVi) { '{0}.{1}.{2}.{3}' -f $oVi.FileMajorPart, $oVi.FileMinorPart, $oVi.FileBuildPart, $oVi.FilePrivatePart }
-                    ProductVersion = if ($oVi) { $oVi.ProductVersion }
-                    ProductName = if ($oVi) { $oVi.ProductName }
-                    CompanyName = if ($oVi) { $oVi.CompanyName }
-                    FileDescription = if ($oVi) { $oVi.FileDescription }
-                    OriginalFilename = if ($oVi) { $oVi.OriginalFilename }
-                    SignatureStatus = if ($oSig) { "$($oSig.Status)" }
-                    Signer = if ($oSig -and $oSig.SignerCertificate) { $oSig.SignerCertificate.Subject }
-                    SHA256 = if ($oF) { $oF.Hash }
-                    FileCreated = if ($oF -and $oF.Item) { $oF.Item.CreationTime.ToString('yyyy-MM-dd HH:mm:ss') }
-                    FileModified = if ($oF -and $oF.Item) { $oF.Item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') }
-                    StartTime = if ($_.CreationDate) { $_.CreationDate.ToString('yyyy-MM-dd HH:mm:ss') }
+                    FileVersion = $sFileVersion
+                    ProductVersion = $sProductVersion
+                    ProductName = $sProductName
+                    CompanyName = $sCompany
+                    FileDescription = $sDescription
+                    OriginalFilename = $sOriginal
+                    SignatureStatus = $sSigStatus
+                    Signer = $sSigner
+                    SHA256 = $sHash
+                    FileCreated = $sCreated
+                    FileModified = $sModified
+                    StartTime = $sStart
                     Modules = $hMod[[int]$_.ProcessId]
                     CommandLine = $_.CommandLine
                 }

@@ -278,7 +278,7 @@
         PSSomeIISThings (Get-IISSiteBinding / Get-IISApplication, only for -IISSites / -IISApplications).
 
         2.1.0 (2026-12-24) - System Summary now shows UBR / FullBuild (OS patch revision). New -AssemblyCopies topic (.NET assembly copies, optionally in IIS
-            application folders), 'Compliance summary' first tab, and Process Snapshot now
+            application folders), a 'Compliance' first tab (summary page + one page per check), and Process Snapshot now
             shows ParentName/ParentProcessId and executable version, vendor, signature, SHA256,
             file dates, start time and loaded modules. New -ThrottleLimit: number of servers
             audited in parallel (runspaces, default 1 = sequential). Workers import the same
@@ -1250,12 +1250,32 @@
             return
         }
 
-        # Summary tab (first): one row per server with the overall compliance result.
+        # Compliance tab (first): a summary page (one row per server, one column per check) and one
+        # page per check listing every server's status and details.
         if ($aSummary.Count) {
-            $sSummaryTab = 'Summary'
+            $sSummaryTab = 'Compliance'
             $aTabs = @($sSummaryTab) + @($aTabs)
-            $aSpecs.Insert(0, @{ Tab = $sSummaryTab; Title = 'Compliance summary'; Name = 'Server'; Data = @($aSummary)
-                ColumnOrder = @('Server', 'Result', 'Details'); NoSort = $true })
+            $aCheckRows = foreach ($hSpec in @($aSpecs | Where-Object { $_.Title -eq 'Compliance' -and $_.Tab -ne $sSummaryTab })) {
+                foreach ($oRow in $hSpec.Data) { [PSCustomObject]@{ Server = $hSpec.Tab; Check = $oRow.Check; Status = $oRow.Status; Severity = $oRow.Severity; Details = $oRow.Details } }
+            }
+            $aCheckRows = @($aCheckRows)
+            $aSummaryRows = foreach ($oSum in $aSummary) {
+                $hRow = [ordered]@{ Server = $oSum.Server; Result = $oSum.Result }
+                $aOwn = @($aCheckRows | Where-Object { $_.Server -eq $oSum.Server })
+                foreach ($oOwn in $aOwn) { $hRow[$oOwn.Check] = $oOwn.Status }
+                if (-not $aOwn) { $hRow['Details'] = $oSum.Details }
+                [PSCustomObject]$hRow
+            }
+            $aSpecs.Insert(0, @{ Tab = $sSummaryTab; Title = 'Summary'; Name = 'Server'; Data = @($aSummaryRows)
+                ColumnOrder = @('Server', 'Result') + @($aCheckRows | ForEach-Object { $_.Check } | Sort-Object -Unique); NoSort = $true })
+            $iPage = 1
+            foreach ($sCheckName in @($aCheckRows | ForEach-Object { $_.Check } | Sort-Object -Unique)) {
+                $aPage = @($aCheckRows | Where-Object { $_.Check -eq $sCheckName } | Sort-Object @{ Expression = {
+                    switch ($_.Status) { 'Non-compliant' { 0 } 'Error' { 1 } 'Unknown' { 2 } default { 3 } } } }, Server |
+                    Select-Object Server, Status, Details)
+                $aSpecs.Insert($iPage++, @{ Tab = $sSummaryTab; Title = $sCheckName; Name = 'Server'; Data = $aPage
+                    ColumnOrder = @('Server', 'Status', 'Details'); NoSort = $true })
+            }
         }
 
         # ===== Persist gpresult HTML into the sibling _items folder =====
