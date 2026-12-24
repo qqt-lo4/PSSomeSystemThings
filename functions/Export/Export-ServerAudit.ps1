@@ -277,7 +277,7 @@
         PSSomeActiveDirectoryThings (Get-W32TimeConfiguration, Resolve-ADSidName),
         PSSomeIISThings (Get-IISSiteBinding / Get-IISApplication, only for -IISSites / -IISApplications).
 
-        2.1.0 (2026-12-24) - New -AssemblyCopies topic (.NET assembly copies, optionally in IIS
+        2.1.0 (2026-12-24) - System Summary now shows UBR / FullBuild (OS patch revision). New -AssemblyCopies topic (.NET assembly copies, optionally in IIS
             application folders), 'Compliance summary' first tab, and Process Snapshot now
             shows ParentName/ParentProcessId and executable version, vendor, signature, SHA256,
             file dates, start time and loaded modules. New -ThrottleLimit: number of servers
@@ -537,12 +537,15 @@
             $cs  = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
             $aIp = @((Get-CimInstance Win32_NetworkAdapterConfiguration -Filter "IPEnabled=True" -ErrorAction SilentlyContinue).IPAddress |
                 Where-Object { $_ -and $_ -notmatch ':' })
+            $iUbr = try { [int](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR -ErrorAction Stop).UBR } catch { $null }
             [PSCustomObject][ordered]@{
                 ComputerName      = $env:COMPUTERNAME
                 Domain            = $cs.Domain
                 OS                = $os.Caption
                 Version           = $os.Version
                 Build             = $os.BuildNumber
+                UBR               = $iUbr
+                FullBuild         = if ($null -ne $iUbr) { "$($os.Version).$iUbr" } else { $null }
                 Architecture      = $os.OSArchitecture
                 InstallDate       = $os.InstallDate
                 LastBootUpTime    = $os.LastBootUpTime
