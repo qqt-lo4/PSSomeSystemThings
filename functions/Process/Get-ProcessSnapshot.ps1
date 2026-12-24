@@ -22,7 +22,7 @@ function Get-ProcessSnapshot {
         Existing PSSession(s) for remote execution. Mutually exclusive with -ComputerName.
 
     .OUTPUTS
-        [PSCustomObject[]] One object per process: Name, ProcessId, ParentProcessId, ParentName, User, Path, CommandLine.
+        [PSCustomObject[]] One object per process: Name, ProcessId, ParentProcessId, ParentName, User, Path, FileVersion, ProductVersion, CommandLine.
 
     .EXAMPLE
         Get-ProcessSnapshot -ComputerName SRV01 -Credential $cred
@@ -62,7 +62,14 @@ function Get-ProcessSnapshot {
             $hName = @{}
             foreach ($oP in $aProcs) { $hName[[int]$oP.ProcessId] = $oP.Name }
 
+            # Version info is read once per distinct executable path.
+            $hVer = @{}
+            foreach ($sPath in ($aProcs | Where-Object { $_.ExecutablePath } | ForEach-Object { $_.ExecutablePath } | Select-Object -Unique)) {
+                $hVer[$sPath] = try { (Get-Item -LiteralPath $sPath -ErrorAction Stop).VersionInfo } catch { $null }
+            }
+
             $aProcs | ForEach-Object {
+                $oVi = if ($_.ExecutablePath) { $hVer[$_.ExecutablePath] }
                 [PSCustomObject][ordered]@{
                     Name        = $_.Name
                     ProcessId   = $_.ProcessId
@@ -70,6 +77,8 @@ function Get-ProcessSnapshot {
                     ParentName  = $hName[[int]$_.ParentProcessId]
                     User        = $hUser[[int]$_.ProcessId]
                     Path        = $_.ExecutablePath
+                    FileVersion = if ($oVi) { '{0}.{1}.{2}.{3}' -f $oVi.FileMajorPart, $oVi.FileMinorPart, $oVi.FileBuildPart, $oVi.FilePrivatePart }
+                    ProductVersion = if ($oVi) { $oVi.ProductVersion }
                     CommandLine = $_.CommandLine
                 }
             } | Sort-Object Name, ProcessId

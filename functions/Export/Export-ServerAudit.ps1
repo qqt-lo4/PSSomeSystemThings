@@ -915,7 +915,7 @@
                 if ($aProc.Count) {
                     $aSpecs.Add(@{ Tab = $sServer; Title = 'Process Snapshot'; Name = 'ProcessId'
                         Data = $aProc
-                        ColumnOrder = @('Name', 'ProcessId', 'ParentName', 'ParentProcessId', 'Service', 'User', 'Path', 'CommandLine')
+                        ColumnOrder = @('Name', 'ProcessId', 'ParentName', 'ParentProcessId', 'Service', 'User', 'Path', 'FileVersion', 'ProductVersion', 'CommandLine')
                         Linkable = @('Service') })
                 }
 
