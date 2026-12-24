@@ -85,9 +85,12 @@
         The scriptblock receives the server's data as $Data (hashtable: topic name -> rows, for
         example $Data.Hotfixes, $Data.IISSites) and the server name as $Server, and must
         return a hashtable:
-            Applicable : $true  = the weakness applies to the server (non-compliant),
-                         $false = it does not apply (compliant), $null = unknown.
-            Details    : why - the failing condition, or the reason it does not apply.
+            Status     : 'Compliant', 'Non-compliant', 'Unknown' or 'Unreachable'.
+                         (legacy: Applicable = $true -> Non-compliant, $false -> Compliant,
+                         $null -> Unknown)
+            Details    : why - the failing condition, or the reason it is compliant.
+        $Data.Connection (Server, Reachable, Error) is always present: when the server could not
+        be reached nothing else is collected and a check should return 'Unreachable'.
         A check that throws or returns something else is reported as 'Error'. Results appear in
         a 'Compliance' section at the top of each server tab.
 
@@ -256,12 +259,13 @@
                 Requires = 'RolesFeatures', 'IISSites'
                 Severity = 'High'
                 Test     = {
+                    if (-not @($Data.Connection)[0].Reachable) { return @{ Status = 'Unreachable'; Details = @($Data.Connection)[0].Error } }
                     if ($Data.RolesFeatures.Name -notcontains 'Web-Server') {
-                        return @{ Applicable = $false; Details = 'IIS role not installed' }
+                        return @{ Status = 'Compliant'; Details = 'IIS role not installed' }
                     }
                     $aActive = @($Data.IISSites | Where-Object { $_.State -like 'Started*' -and $_.Listening })
-                    if (-not $aActive) { return @{ Applicable = $false; Details = 'No IIS site is listening' } }
-                    @{ Applicable = $true; Details = "Listening: $(($aActive | ForEach-Object { "$($_.Site):$($_.Port)" }) -join ', ')" }
+                    if (-not $aActive) { return @{ Status = 'Compliant'; Details = 'No IIS site is listening' } }
+                    @{ Status = 'Non-compliant'; Details = "Listening: $(($aActive | ForEach-Object { "$($_.Site):$($_.Port)" }) -join ', ')" }
                 }
             }
         }
@@ -278,13 +282,17 @@
         PSSomeIISThings (Get-IISSiteBinding / Get-IISApplication, only for -IISSites / -IISApplications).
 
         2.1.0 (2026-12-24) - System Summary now shows UBR / FullBuild (OS patch revision). New -AssemblyCopies topic (.NET assembly copies, optionally in IIS
-            application folders), a 'Compliance' first tab (Totals, summary page + one page per check; unreachable servers are reported as Unreachable), and Process Snapshot now
+            application folders), a 'Compliance' first tab (Totals, summary page + one page per check
+            with a check-details table). Compliance checks now return Status (Compliant /
+            Non-compliant / Unknown / Unreachable; legacy Applicable still accepted) and get
+            $Data.Connection: an unreachable server gets a 'Collection error' page and its checks
+            decide the status. Process Snapshot now
             shows ParentName/ParentProcessId and executable version, vendor, signature, SHA256,
             file dates, start time and loaded modules. New -ThrottleLimit: number of servers
             audited in parallel (runspaces, default 1 = sequential). Workers import the same
             modules as the calling session and the compliance checks are re-created from their
             text, so they must only rely on $Data / $Server. Results are merged in -Servers order.
-        2.0.0 - Modular: one switch per topic (see parameters). With no topic switch (or
+        2.0.0 (2026-12-23) - Modular: one switch per topic (see parameters). With no topic switch (or
             -All) everything is collected, as before. Includes the new -IISSites topic
             (Get-IISSiteBinding): IIS sites, bindings and app pools, and -IISApplications
             (Get-IISApplication): applications, pools, content/web.config/worker/log
@@ -493,37 +501,75 @@
         }
 
         # Runs one compliance check against a server's collected data. The check must return a
-        # hashtable: Applicable ($true = the weakness applies / non-compliant, $false = it does not,
-        # $null = unknown) and Details (why). Any failure becomes an 'Error' row, never an exception.
+        # hashtable: Status ('Compliant', 'Non-compliant', 'Unknown' or 'Unreachable') and Details (why).
+        # The legacy form Applicable ($true = non-compliant, $false = compliant, $null = unknown) is still
+        # accepted. Any failure becomes an 'Error' row, never an exception.
         function Invoke-ComplianceCheck {
             Param([string]$sName, $oCheck, [hashtable]$hData, [string]$sServer)
             $sbTest = if ($oCheck -is [scriptblock]) { $oCheck } else { $oCheck.Test }
             $hMeta  = if ($oCheck -is [System.Collections.IDictionary]) { $oCheck } else { @{} }
-            $sStatus = 'Error'; $sApplicable = 'Error'; $sDetails = $null
+            $sStatus = 'Error'; $sDetails = $null
             try {
                 $aVars = @((New-Object System.Management.Automation.PSVariable 'Data', $hData),
                            (New-Object System.Management.Automation.PSVariable 'Server', $sServer))
                 $aOut  = @($sbTest.InvokeWithContext(@{}, $aVars, @($hData, $sServer)))
                 $hRes  = $aOut | Where-Object { $_ -is [System.Collections.IDictionary] } | Select-Object -Last 1
-                if (-not $hRes) { throw "the check must return a hashtable with 'Applicable' and 'Details'" }
+                if (-not $hRes) { throw "the check must return a hashtable with 'Status' and 'Details'" }
                 $sDetails = $hRes['Details']
-                $bApp = $hRes['Applicable']
-                if ($bApp -eq $true -and $bApp -is [bool])      { $sStatus = 'Non-compliant'; $sApplicable = 'Yes' }
-                elseif ($bApp -eq $false -and $bApp -is [bool]) { $sStatus = 'Compliant';     $sApplicable = 'No' }
-                elseif ($null -eq $bApp)                        { $sStatus = 'Unknown';       $sApplicable = 'Unknown' }
-                else { throw "'Applicable' must be `$true, `$false or `$null" }
+                if ($hRes.Contains('Status')) {
+                    $sStatus = @('Compliant', 'Non-compliant', 'Unknown', 'Unreachable') | Where-Object { $_ -eq "$($hRes['Status'])" } | Select-Object -First 1
+                    if (-not $sStatus) { $sStatus = 'Error'; throw "'Status' must be Compliant, Non-compliant, Unknown or Unreachable (got '$($hRes['Status'])')" }
+                } else {
+                    $bApp = $hRes['Applicable']
+                    if ($bApp -eq $true -and $bApp -is [bool])      { $sStatus = 'Non-compliant' }
+                    elseif ($bApp -eq $false -and $bApp -is [bool]) { $sStatus = 'Compliant' }
+                    elseif ($null -eq $bApp)                        { $sStatus = 'Unknown' }
+                    else { throw "'Applicable' must be `$true, `$false or `$null" }
+                }
             } catch {
                 $sDetails = "Check error: $($_.Exception.Message)"
             }
             [PSCustomObject][ordered]@{
                 Check       = $sName
                 Status      = $sStatus
-                Applicable  = $sApplicable
                 Severity    = $hMeta['Severity']
                 Details     = $sDetails
                 Description = $hMeta['Description']
                 Remediation = $hMeta['Remediation']
             }
+        }
+
+        # Evaluates the checks on one server and adds its Compliance page and summary row.
+        # $hData holds the collected topics plus 'Connection' (Server, Reachable, Error), so a check
+        # can return 'Unreachable' itself when nothing could be collected.
+        function Add-ServerCompliance {
+            Param([string]$sServer, [int]$iSpecStart, $oConnection)
+            $hData = @{}
+            foreach ($sTopic in $aTopicNames) { if ($hSel[$sTopic]) { $hData[$sTopic] = @() } }
+            foreach ($hSpec in @($aSpecs | Where-Object { $_.Tab -eq $sServer -and $_.Data })) {
+                $sTopic = $hTitleTopic[$hSpec.Title]
+                if (-not $sTopic -and $hSpec.Title -like 'Events - *') { $sTopic = 'EventEntries' }
+                if ($sTopic) { $hData[$sTopic] = @($hData[$sTopic]) + @($hSpec.Data) }
+            }
+            $hData['Connection'] = @($oConnection)
+            $aCompliance = @(foreach ($sCheck in ($Compliance.Keys | Sort-Object)) {
+                Invoke-ComplianceCheck -sName $sCheck -oCheck $Compliance[$sCheck] -hData $hData -sServer $sServer
+            })
+            # Placed first in the server tab.
+            $aSpecs.Insert($iSpecStart, @{ Tab = $sServer; Title = 'Compliance'; Name = 'Check'; Data = $aCompliance
+                ColumnOrder = @('Check', 'Status', 'Severity', 'Details', 'Description', 'Remediation')
+                NoSort = $true })
+            $iNonCompliant = @($aCompliance | Where-Object { $_.Status -eq 'Non-compliant' }).Count
+            $aProblem = @($aCompliance | Where-Object { $_.Status -ne 'Compliant' })
+            $sResult = if ($iNonCompliant) { 'Non-compliant' }
+                elseif (@($aCompliance | Where-Object { $_.Status -eq 'Error' }).Count) { 'Error' }
+                elseif (@($aCompliance | Where-Object { $_.Status -eq 'Unreachable' }).Count) { 'Unreachable' }
+                elseif (@($aCompliance | Where-Object { $_.Status -eq 'Unknown' }).Count) { 'Unknown' }
+                else { 'Compliant' }
+            $sDetails = if ($aProblem.Count) { ($aProblem | ForEach-Object { "$($_.Check) [$($_.Status)] : $($_.Details)" }) -join "`n" }
+                else { ($aCompliance | ForEach-Object { "$($_.Check) : $($_.Details)" }) -join "`n" }
+            $aSummary.Add([PSCustomObject][ordered]@{ Server = $sServer; Result = $sResult; Details = $sDetails })
+            Write-Host "Server audit: '$sServer' compliance - $iNonCompliant non-compliant check(s) out of $($aCompliance.Count)." -ForegroundColor Cyan
         }
 
         # Base collection split into four scriptblocks (summary / services /
@@ -667,9 +713,15 @@
             } catch {
                 Write-Warning "$sCallerName : cannot open a session to '$sServer' - $($_.Exception.Message)"
                 $aTabs += $sServer
-                $aSummary.Add([PSCustomObject][ordered]@{ Server = $sServer; Result = 'Unreachable'; Details = "Cannot open a session: $($_.Exception.Message)" })
+                $sConnError = "Cannot open a session: $($_.Exception.Message)"
+                $iUnreachStart = $aSpecs.Count
                 $aSpecs.Add(@{ Tab = $sServer; Title = 'Collection error'; Name = 'Server'
-                    Data = @([PSCustomObject]@{ Server = $sServer; Error = $_.Exception.Message }) })
+                    Data = @([PSCustomObject]@{ Server = $sServer; Reachable = $false; Error = $sConnError }) })
+                if ($Compliance -and $Compliance.Count) {
+                    Add-ServerCompliance -sServer $sServer -iSpecStart $iUnreachStart -oConnection ([PSCustomObject]@{ Server = $sServer; Reachable = $false; Error = $sConnError })
+                } else {
+                    $aSummary.Add([PSCustomObject][ordered]@{ Server = $sServer; Result = 'Unreachable'; Details = $sConnError })
+                }
                 continue
             }
 
@@ -1115,30 +1167,7 @@
 
             # --- Compliance: evaluate the checks on this server's collected data ---
             if ($Compliance -and $Compliance.Count) {
-                $hData = @{}
-                foreach ($sTopic in $aTopicNames) { if ($hSel[$sTopic]) { $hData[$sTopic] = @() } }
-                foreach ($hSpec in @($aSpecs | Where-Object { $_.Tab -eq $sServer -and $_.Data })) {
-                    $sTopic = $hTitleTopic[$hSpec.Title]
-                    if (-not $sTopic -and $hSpec.Title -like 'Events - *') { $sTopic = 'EventEntries' }
-                    if ($sTopic) { $hData[$sTopic] = @($hData[$sTopic]) + @($hSpec.Data) }
-                }
-                $aCompliance = @(foreach ($sCheck in ($Compliance.Keys | Sort-Object)) {
-                    Invoke-ComplianceCheck -sName $sCheck -oCheck $Compliance[$sCheck] -hData $hData -sServer $sServer
-                })
-                # Placed first in the server tab.
-                $aSpecs.Insert($iSpecStart, @{ Tab = $sServer; Title = 'Compliance'; Name = 'Check'; Data = $aCompliance
-                    ColumnOrder = @('Check', 'Status', 'Applicable', 'Severity', 'Details', 'Description', 'Remediation')
-                    NoSort = $true })
-                $iNonCompliant = @($aCompliance | Where-Object { $_.Status -eq 'Non-compliant' }).Count
-                $aProblem = @($aCompliance | Where-Object { $_.Status -ne 'Compliant' })
-                $sResult = if ($iNonCompliant) { 'Non-compliant' }
-                    elseif (@($aCompliance | Where-Object { $_.Status -eq 'Error' }).Count) { 'Error' }
-                    elseif (@($aCompliance | Where-Object { $_.Status -eq 'Unknown' }).Count) { 'Unknown' }
-                    else { 'Compliant' }
-                $sDetails = if ($aProblem.Count) { ($aProblem | ForEach-Object { "$($_.Check) [$($_.Status)] : $($_.Details)" }) -join "`n" }
-                    else { ($aCompliance | ForEach-Object { "$($_.Check) : $($_.Details)" }) -join "`n" }
-                $aSummary.Add([PSCustomObject][ordered]@{ Server = $sServer; Result = $sResult; Details = $sDetails })
-                Write-Host "Server audit: '$sServer' compliance - $iNonCompliant non-compliant check(s) out of $($aCompliance.Count)." -ForegroundColor Cyan
+                Add-ServerCompliance -sServer $sServer -iSpecStart $iSpecStart -oConnection ([PSCustomObject]@{ Server = $sServer; Reachable = $true; Error = $null })
             }
         }
         } # end of $sbAudit
@@ -1259,12 +1288,7 @@
                 foreach ($oRow in $hSpec.Data) { [PSCustomObject]@{ Server = $hSpec.Tab; Check = $oRow.Check; Status = $oRow.Status; Severity = $oRow.Severity; Details = $oRow.Details } }
             }
             $aCheckRows = @($aCheckRows | Where-Object { $_ })
-            # Unreachable servers have no collected data: every check is             reported as Unreachable.
             $aCheckNames = @($Compliance.Keys | Sort-Object)
-            $aUnreachable = @($aSummary | Where-Object { $_.Result -eq 'Unreachable' })
-            $aCheckRows += @(foreach ($oUn in $aUnreachable) {
-                foreach ($sCheckName in $aCheckNames) { [PSCustomObject]@{ Server = $oUn.Server; Check = $sCheckName; Status = 'Unreachable'; Severity = $null; Details = $oUn.Details } }
-            })
             $aSummaryRows = foreach ($oSum in $aSummary) {
                 $hRow = [ordered]@{ Server = $oSum.Server; Result = $oSum.Result }
                 $aOwn = @($aCheckRows | Where-Object { $_.Server -eq $oSum.Server })
@@ -1296,6 +1320,10 @@
                 $aPage = @($aCheckRows | Where-Object { $_.Check -eq $sCheckName } | Sort-Object @{ Expression = {
                     switch ($_.Status) { 'Non-compliant' { 0 } 'Error' { 1 } 'Unknown' { 2 } 'Unreachable' { 3 } default { 4 } } } }, Server |
                     Select-Object Server, Status, Details)
+                $hCheckMeta = if ($Compliance[$sCheckName] -is [System.Collections.IDictionary]) { $Compliance[$sCheckName] } else { @{} }
+                $aSpecs.Insert($iPage++, @{ Tab = $sSummaryTab; Title = "$sCheckName - Check details"; Name = 'Severity'
+                    Data = @([PSCustomObject][ordered]@{ Severity = $hCheckMeta['Severity']; Description = $hCheckMeta['Description']; Remediation = $hCheckMeta['Remediation'] })
+                    ColumnOrder = @('Severity', 'Description', 'Remediation'); NoSort = $true })
                 $aSpecs.Insert($iPage++, @{ Tab = $sSummaryTab; Title = $sCheckName; Name = 'Server'; Data = $aPage
                     ColumnOrder = @('Server', 'Status', 'Details'); NoSort = $true })
             }
