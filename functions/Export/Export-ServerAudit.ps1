@@ -278,7 +278,7 @@
         PSSomeIISThings (Get-IISSiteBinding / Get-IISApplication, only for -IISSites / -IISApplications).
 
         2.1.0 (2026-12-24) - System Summary now shows UBR / FullBuild (OS patch revision). New -AssemblyCopies topic (.NET assembly copies, optionally in IIS
-            application folders), a 'Compliance' first tab (summary page + one page per check), and Process Snapshot now
+            application folders), a 'Compliance' first tab (Totals, summary page + one page per check; unreachable servers are reported as Unreachable), and Process Snapshot now
             shows ParentName/ParentProcessId and executable version, vendor, signature, SHA256,
             file dates, start time and loaded modules. New -ThrottleLimit: number of servers
             audited in parallel (runspaces, default 1 = sequential). Workers import the same
@@ -667,7 +667,7 @@
             } catch {
                 Write-Warning "$sCallerName : cannot open a session to '$sServer' - $($_.Exception.Message)"
                 $aTabs += $sServer
-                $aSummary.Add([PSCustomObject][ordered]@{ Server = $sServer; Result = 'Error'; Details = "Cannot open a session: $($_.Exception.Message)" })
+                $aSummary.Add([PSCustomObject][ordered]@{ Server = $sServer; Result = 'Unreachable'; Details = "Cannot open a session: $($_.Exception.Message)" })
                 $aSpecs.Add(@{ Tab = $sServer; Title = 'Collection error'; Name = 'Server'
                     Data = @([PSCustomObject]@{ Server = $sServer; Error = $_.Exception.Message }) })
                 continue
@@ -1258,7 +1258,13 @@
             $aCheckRows = foreach ($hSpec in @($aSpecs | Where-Object { $_.Title -eq 'Compliance' -and $_.Tab -ne $sSummaryTab })) {
                 foreach ($oRow in $hSpec.Data) { [PSCustomObject]@{ Server = $hSpec.Tab; Check = $oRow.Check; Status = $oRow.Status; Severity = $oRow.Severity; Details = $oRow.Details } }
             }
-            $aCheckRows = @($aCheckRows)
+            $aCheckRows = @($aCheckRows | Where-Object { $_ })
+            # Unreachable servers have no collected data: every check is             reported as Unreachable.
+            $aCheckNames = @($Compliance.Keys | Sort-Object)
+            $aUnreachable = @($aSummary | Where-Object { $_.Result -eq 'Unreachable' })
+            $aCheckRows += @(foreach ($oUn in $aUnreachable) {
+                foreach ($sCheckName in $aCheckNames) { [PSCustomObject]@{ Server = $oUn.Server; Check = $sCheckName; Status = 'Unreachable'; Severity = $null; Details = $oUn.Details } }
+            })
             $aSummaryRows = foreach ($oSum in $aSummary) {
                 $hRow = [ordered]@{ Server = $oSum.Server; Result = $oSum.Result }
                 $aOwn = @($aCheckRows | Where-Object { $_.Server -eq $oSum.Server })
@@ -1266,12 +1272,29 @@
                 if (-not $aOwn) { $hRow['Details'] = $oSum.Details }
                 [PSCustomObject]$hRow
             }
-            $aSpecs.Insert(0, @{ Tab = $sSummaryTab; Title = 'Summary'; Name = 'Server'; Data = @($aSummaryRows)
-                ColumnOrder = @('Server', 'Result') + @($aCheckRows | ForEach-Object { $_.Check } | Sort-Object -Unique); NoSort = $true })
-            $iPage = 1
-            foreach ($sCheckName in @($aCheckRows | ForEach-Object { $_.Check } | Sort-Object -Unique)) {
+            # Totals: number of servers per status, overall then per check.
+            $aStatuses = 'Non-compliant', 'Unknown', 'Error', 'Unreachable', 'Compliant'
+            $aTotals = @(
+                $hT = [ordered]@{ Scope = 'All checks (server result)' }
+                foreach ($sSt in $aStatuses) { $hT[$sSt] = @($aSummary | Where-Object { $_.Result -eq $sSt }).Count }
+                $hT['Servers'] = $aSummary.Count
+                [PSCustomObject]$hT
+                foreach ($sCheckName in $aCheckNames) {
+                    $aOfCheck = @($aCheckRows | Where-Object { $_.Check -eq $sCheckName })
+                    $hT = [ordered]@{ Scope = $sCheckName }
+                    foreach ($sSt in $aStatuses) { $hT[$sSt] = @($aOfCheck | Where-Object { $_.Status -eq $sSt }).Count }
+                    $hT['Servers'] = $aOfCheck.Count
+                    [PSCustomObject]$hT
+                }
+            )
+            $aSpecs.Insert(0, @{ Tab = $sSummaryTab; Title = 'Totals'; Name = 'Scope'; Data = $aTotals
+                ColumnOrder = @('Scope') + $aStatuses + @('Servers'); NoSort = $true })
+            $aSpecs.Insert(1, @{ Tab = $sSummaryTab; Title = 'Summary'; Name = 'Server'; Data = @($aSummaryRows)
+                ColumnOrder = @('Server', 'Result') + $aCheckNames + @('Details'); NoSort = $true })
+            $iPage = 2
+            foreach ($sCheckName in $aCheckNames) {
                 $aPage = @($aCheckRows | Where-Object { $_.Check -eq $sCheckName } | Sort-Object @{ Expression = {
-                    switch ($_.Status) { 'Non-compliant' { 0 } 'Error' { 1 } 'Unknown' { 2 } default { 3 } } } }, Server |
+                    switch ($_.Status) { 'Non-compliant' { 0 } 'Error' { 1 } 'Unknown' { 2 } 'Unreachable' { 3 } default { 4 } } } }, Server |
                     Select-Object Server, Status, Details)
                 $aSpecs.Insert($iPage++, @{ Tab = $sSummaryTab; Title = $sCheckName; Name = 'Server'; Data = $aPage
                     ColumnOrder = @('Server', 'Status', 'Details'); NoSort = $true })
