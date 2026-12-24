@@ -71,6 +71,11 @@
         Maximum number of events retrieved per event log, most recent first. Default: 100.
         Only used with -EventEntries (or -All / no topic switch).
 
+    .PARAMETER ThrottleLimit
+        Maximum number of servers audited in parallel (runspaces). Default 1 = sequential.
+        Parallel workers re-import the modules loaded in the calling session, and the
+        -Compliance scriptblocks are re-created from their text (use only $Data / $Server).
+
     .PARAMETER Compliance
         Hashtable of compliance checks evaluated, per server, on the collected data. Each key is
         the check name; each value is either a scriptblock or a hashtable with a 'Test'
@@ -274,7 +279,11 @@
 
         2.1.0 (2026-12-24) - New -AssemblyCopies topic (.NET assembly copies, optionally in IIS
             application folders), 'Compliance summary' first tab, and Process Snapshot now
-            shows ParentName/ParentProcessId and executable version, vendor, signature, SHA256, file dates, start time and loaded modules.
+            shows ParentName/ParentProcessId and executable version, vendor, signature, SHA256,
+            file dates, start time and loaded modules. New -ThrottleLimit: number of servers
+            audited in parallel (runspaces, default 1 = sequential). Workers import the same
+            modules as the calling session and the compliance checks are re-created from their
+            text, so they must only rely on $Data / $Server. Results are merged in -Servers order.
         2.0.0 - Modular: one switch per topic (see parameters). With no topic switch (or
             -All) everything is collected, as before. Includes the new -IISSites topic
             (Get-IISSiteBinding): IIS sites, bindings and app pools, and -IISApplications
@@ -388,7 +397,10 @@
         [switch]$EventLogConfig,
         [switch]$EventEntries,
 
-        [hashtable]$Compliance
+        [hashtable]$Compliance,
+
+        [ValidateRange(1, 64)]
+        [int]$ThrottleLimit = 1
     )
 
     Begin {
@@ -458,6 +470,11 @@
         $sFilePath    = Join-Path $FolderPath $sFileName
         $sCallerName  = "Exporting Server Audit"
         $aWindowsLogs = @('Application', 'Security', 'Setup', 'System', 'ForwardedEvents')
+
+        # Everything below up to the end of the per-server loop lives in $sbAudit so it can run
+        # either inline (dot-sourced, sequential) or inside runspaces (-ThrottleLimit > 1), where
+        # each worker audits one server and returns its own specs / summary.
+        $sbAudit = {
 
         # Per-server progress helper. Each collection step calls this to move a
         # nested progress bar under the outer -Id 1 loop so a slow server does
@@ -631,7 +648,7 @@
         $aSummary   = [System.Collections.Generic.List[object]]::new()
         $iServer    = 0
 
-        foreach ($sServer in $Servers) {
+        foreach ($sServer in $aWorkServers) {
             $iServer++
             Write-Progress -Id 1 -Activity $sCallerName `
                 -Status "Auditing $sServer ($iServer/$($Servers.Count))..." `
@@ -1119,6 +1136,109 @@
                     else { ($aCompliance | ForEach-Object { "$($_.Check) : $($_.Details)" }) -join "`n" }
                 $aSummary.Add([PSCustomObject][ordered]@{ Server = $sServer; Result = $sResult; Details = $sDetails })
                 Write-Host "Server audit: '$sServer' compliance - $iNonCompliant non-compliant check(s) out of $($aCompliance.Count)." -ForegroundColor Cyan
+            }
+        }
+        } # end of $sbAudit
+
+        if ($ThrottleLimit -le 1 -or @($Servers).Count -le 1) {
+            $aWorkServers = $Servers
+            . $sbAudit
+        } else {
+            $aSpecs     = [System.Collections.Generic.List[object]]::new()
+            $aGpResults = [System.Collections.Generic.List[object]]::new()
+            $aTabs      = @()
+            $aSummary   = [System.Collections.Generic.List[object]]::new()
+
+            # Scriptblocks cannot cross runspaces: the compliance checks travel as text.
+            $hComplianceText = $null
+            if ($Compliance) {
+                $hComplianceText = @{}
+                foreach ($sCheck in $Compliance.Keys) {
+                    $oCheck = $Compliance[$sCheck]
+                    if ($oCheck -is [scriptblock]) { $hComplianceText[$sCheck] = $oCheck.ToString() }
+                    else {
+                        $hCopy = @{}
+                        foreach ($sKey in $oCheck.Keys) { $hCopy[$sKey] = if ($oCheck[$sKey] -is [scriptblock]) { $oCheck[$sKey].ToString() } else { $oCheck[$sKey] } }
+                        $hComplianceText[$sCheck] = $hCopy
+                    }
+                }
+            }
+
+            # The workers import the same non-system modules as the calling session.
+            $aModulePaths = @(Get-Module | Where-Object {
+                $_.Path -and $_.Path -notlike "$PSHOME*" -and $_.Path -notlike "$env:windir*" -and $_.Name -ne 'PSReadLine'
+            } | ForEach-Object { $_.Path })
+
+            $sWorker = {
+                Param($hCtx)
+                foreach ($sVar in $hCtx.Keys) { Set-Variable -Name $sVar -Value $hCtx[$sVar] }
+                foreach ($sMod in $aModulePaths) { try { Import-Module -Name $sMod -DisableNameChecking -ErrorAction Stop } catch { Write-Warning "Cannot import module $sMod - $($_.Exception.Message)" } }
+                if ($aComplianceText) {
+                    $Compliance = @{}
+                    foreach ($sCheck in $aComplianceText.Keys) {
+                        $oText = $aComplianceText[$sCheck]
+                        if ($oText -is [string]) { $Compliance[$sCheck] = [scriptblock]::Create($oText) }
+                        else {
+                            $hCopy = @{}
+                            foreach ($sKey in $oText.Keys) { $hCopy[$sKey] = if ($sKey -eq 'Test') { [scriptblock]::Create($oText[$sKey]) } else { $oText[$sKey] } }
+                            $Compliance[$sCheck] = $hCopy
+                        }
+                    }
+                }
+                $sbAudit = [scriptblock]::Create($sAuditText)
+                . $sbAudit
+                [PSCustomObject]@{ Specs = @($aSpecs); GpResults = @($aGpResults); Tabs = @($aTabs); Summary = @($aSummary) }
+            }
+
+            $oPool = [runspacefactory]::CreateRunspacePool(1, [Math]::Min($ThrottleLimit, @($Servers).Count))
+            $oPool.Open()
+            $aJobs = @()
+            try {
+                foreach ($sSrv in $Servers) {
+                    $hCtx = @{
+                        aWorkServers = @($sSrv); Servers = @($sSrv); hSel = $hSel; Credential = $Credential
+                        sCallerName = $sCallerName; hTitleTopic = $hTitleTopic; aTopicNames = $aTopicNames
+                        aComplianceText = $hComplianceText; Compliance = $null; sBaseName = $sBaseName
+                        aWindowsLogs = $aWindowsLogs; MaxEventsPerLog = $MaxEventsPerLog; AssemblyName = $AssemblyName
+                        bNeedServices = $bNeedServices; bNeedGroups = $bNeedGroups; aModulePaths = $aModulePaths
+                        sAuditText = $sbAudit.ToString()
+                    }
+                    $oPs = [powershell]::Create()
+                    $oPs.RunspacePool = $oPool
+                    [void]$oPs.AddScript($sWorker.ToString()).AddArgument($hCtx)
+                    $aJobs += [PSCustomObject]@{ Server = $sSrv; Ps = $oPs; Handle = $oPs.BeginInvoke() }
+                }
+                Write-Host "Server audit: $(@($Servers).Count) server(s), up to $ThrottleLimit in parallel." -ForegroundColor Cyan
+                while (@($aJobs | Where-Object { -not $_.Handle.IsCompleted }).Count) {
+                    $iDone = @($aJobs | Where-Object { $_.Handle.IsCompleted }).Count
+                    Write-Progress -Id 1 -Activity $sCallerName -Status "Auditing servers in parallel ($iDone/$(@($Servers).Count) done)..." `
+                        -PercentComplete ([int](($iDone / @($Servers).Count) * 100))
+                    Start-Sleep -Milliseconds 500
+                }
+                # Merged in the order of -Servers so the tabs stay stable.
+                foreach ($oJob in $aJobs) {
+                    try {
+                        $oRes = $oJob.Ps.EndInvoke($oJob.Handle) | Select-Object -Last 1
+                        foreach ($oW in $oJob.Ps.Streams.Warning) { Write-Warning "$($oW.Message)" }
+                        foreach ($oI in $oJob.Ps.Streams.Information) { Write-Host "$($oI.MessageData)" -ForegroundColor Cyan }
+                        foreach ($oE in $oJob.Ps.Streams.Error) { Write-Warning "$sCallerName : '$($oJob.Server)' - $($oE.Exception.Message)" }
+                        if ($oRes) {
+                            foreach ($oSpec in $oRes.Specs)        { $aSpecs.Add($oSpec) }
+                            foreach ($oGp in $oRes.GpResults)      { $aGpResults.Add($oGp) }
+                            foreach ($oSum in $oRes.Summary)       { $aSummary.Add($oSum) }
+                            $aTabs += @($oRes.Tabs)
+                        }
+                    } catch {
+                        Write-Warning "$sCallerName : '$($oJob.Server)' worker failed - $($_.Exception.Message)"
+                        $aTabs += $oJob.Server
+                        $aSummary.Add([PSCustomObject][ordered]@{ Server = $oJob.Server; Result = 'Error'; Details = "Worker failed: $($_.Exception.Message)" })
+                        $aSpecs.Add(@{ Tab = $oJob.Server; Title = 'Collection error'; Name = 'Server'
+                            Data = @([PSCustomObject]@{ Server = $oJob.Server; Error = $_.Exception.Message }) })
+                    } finally { $oJob.Ps.Dispose() }
+                }
+            } finally {
+                $oPool.Close(); $oPool.Dispose()
+                Write-Progress -Id 1 -Activity $sCallerName -Completed
             }
         }
 
