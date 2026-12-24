@@ -286,7 +286,7 @@
             with a check-details table). Compliance checks now return Status (Compliant /
             Non-compliant / Unknown / Unreachable; legacy Applicable still accepted) and get
             $Data.Connection: an unreachable server gets a 'Collection error' page and its checks
-            decide the status. Process Snapshot now
+            decide the status. The header server count no longer includes the Compliance tab. Process Snapshot now
             shows ParentName/ParentProcessId and executable version, vendor, signature, SHA256,
             file dates, start time and loaded modules. New -ThrottleLimit: number of servers
             audited in parallel (runspaces, default 1 = sequential). Workers import the same
@@ -1375,7 +1375,7 @@
         # ===== Generate report =====
         $oReport = New-HTMLReport -Title "Server Audit - $sTimestamp" `
             -Brand "Server Audit" `
-            -DeviceInfo "$($aTabs.Count) server(s)" `
+            -DeviceInfo "$(@($Servers).Count) server(s)" `
             -SectionFiles $aSectionFiles `
             -Tabs $aTabs `
             -AccentColor "#3949ab" `
@@ -1383,7 +1383,7 @@
             -ObjectCount $iTotal
 
         Write-Progress -Id 1 -Activity $sCallerName -Completed
-        Write-Host "Server audit exported: $sFilePath ($iTotal objects across $($aTabs.Count) server tab(s))" -ForegroundColor Green
+        Write-Host "Server audit exported: $sFilePath ($iTotal objects across $(@($Servers).Count) server tab(s))" -ForegroundColor Green
 
         return $oReport
     }
