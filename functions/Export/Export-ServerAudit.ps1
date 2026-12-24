@@ -264,7 +264,7 @@
 
     .NOTES
         Author  : Loic Ade
-        Version : 2.0.0
+        Version : 2.1.0
 
         Requires (must be loaded in the session): PSSomeWebUIThings (New-HTMLReport,
         ConvertTo-HTMLSectionV2, ConvertTo-HTMLIFrameSection), PSSomeAppsThings
@@ -272,6 +272,9 @@
         PSSomeActiveDirectoryThings (Get-W32TimeConfiguration, Resolve-ADSidName),
         PSSomeIISThings (Get-IISSiteBinding / Get-IISApplication, only for -IISSites / -IISApplications).
 
+        2.1.0 (2026-12-24) - New -AssemblyCopies topic (.NET assembly copies, optionally in IIS
+            application folders), 'Compliance summary' first tab, and Process Snapshot now
+            shows ParentName/ParentProcessId and executable version, vendor, signature, SHA256, file dates, start time and loaded modules.
         2.0.0 - Modular: one switch per topic (see parameters). With no topic switch (or
             -All) everything is collected, as before. Includes the new -IISSites topic
             (Get-IISSiteBinding): IIS sites, bindings and app pools, and -IISApplications
@@ -915,7 +918,7 @@
                 if ($aProc.Count) {
                     $aSpecs.Add(@{ Tab = $sServer; Title = 'Process Snapshot'; Name = 'ProcessId'
                         Data = $aProc
-                        ColumnOrder = @('Name', 'ProcessId', 'ParentName', 'ParentProcessId', 'Service', 'User', 'Path', 'FileVersion', 'ProductVersion', 'CommandLine')
+                        ColumnOrder = @('Name', 'ProcessId', 'ParentName', 'ParentProcessId', 'Service', 'User', 'Path', 'FileVersion', 'ProductVersion', 'ProductName', 'CompanyName', 'FileDescription', 'OriginalFilename', 'SignatureStatus', 'Signer', 'SHA256', 'FileCreated', 'FileModified', 'StartTime', 'Modules', 'CommandLine')
                         Linkable = @('Service') })
                 }
 
