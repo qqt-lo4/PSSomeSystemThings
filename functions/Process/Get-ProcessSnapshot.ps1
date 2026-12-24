@@ -41,9 +41,11 @@ function Get-ProcessSnapshot {
 
     .NOTES
         Author  : Loic Ade
-        Version : 1.2.0
+        Version : 1.2.1
 
         Version History:
+        1.2.1 (2026-12-24) - Fix: parse error on Windows PowerShell 5.1 (conditional values in the
+            output hashtable are now computed beforehand).
         1.2.0 (2026-12-24) - Adds product/company/description/original filename, Authenticode
             signature, SHA256, file dates, process start time and loaded modules of targeted
             processes (-ModuleProcessName, -NoHash, -NoSignature).
