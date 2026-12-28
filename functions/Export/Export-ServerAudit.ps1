@@ -14,7 +14,7 @@
             - Network routes      : IPv4 routing table (destination, next hop, metric).
             - Disks / volumes     : per-volume size, free space and health.
             - Hosts file          : active (non-comment) hosts file entries.
-            - Installed apps      : machine + user products (Get-InstalledPrograms -ProgramAndFeatures).
+            - Installed apps      : machine + per-user products of all profiles (Get-InstalledPrograms -ProgramAndFeatures -AllUsers).
             - Local users         : local accounts with disabled / never-expires flags.
             - Local groups        : every local group with its members (who has admin / user access).
             - Opened sessions     : logon sessions with user, logon type and start time.
@@ -273,7 +273,7 @@
 
     .NOTES
         Author  : Loic Ade
-        Version : 2.1.0
+        Version : 2.2.0
 
         Requires (must be loaded in the session): PSSomeWebUIThings (New-HTMLReport,
         ConvertTo-HTMLSectionV2, ConvertTo-HTMLIFrameSection), PSSomeAppsThings
@@ -281,6 +281,7 @@
         PSSomeActiveDirectoryThings (Get-W32TimeConfiguration, Resolve-ADSidName),
         PSSomeIISThings (Get-IISSiteBinding / Get-IISApplication, only for -IISSites / -IISApplications).
 
+        2.2.0 (2026-12-28) - Installed Applications now covers the per-user programs of all user profiles (Get-InstalledPrograms -AllUsers, new 'User' column).
         2.1.0 (2026-12-24) - System Summary now shows UBR / FullBuild (OS patch revision). New -AssemblyCopies topic (.NET assembly copies, optionally in IIS
             application folders), a 'Compliance' first tab (Totals, summary page + one page per check
             with a check-details table). Compliance checks now return Status (Compliant /
@@ -806,8 +807,8 @@
                 # --- Installed applications (reused module function) ---
                 if ($hSel.InstalledApps) { Update-InnerProgress 'Apps'
                 try {
-                    $aApps = @(Get-InstalledPrograms -Session $oSession -ProgramAndFeatures |
-                        Select-Object Name, Version, Publisher, InstallDate, Scope |
+                    $aApps = @(Get-InstalledPrograms -Session $oSession -ProgramAndFeatures -AllUsers |
+                        Select-Object Name, Version, Publisher, InstallDate, Scope, User |
                         Sort-Object Name)
                     if ($aApps.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Installed Applications'; Name = 'Name'; Data = $aApps }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' apps - $($_.Exception.Message)" } }
