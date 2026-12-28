@@ -39,7 +39,9 @@ function Get-DotNetAssemblyCopy {
 
     .NOTES
         Author  : Loïc Ade
-        Version : 1.0.0
+        Version : 1.0.1
+
+        1.0.1 - Support older PowerShell versions without ::new() or Get-ChildItem -Depth.
     #>
     Param(
         [Parameter(Mandatory)]
@@ -53,17 +55,35 @@ function Get-DotNetAssemblyCopy {
     $sbCollect = {
         Param([string[]]$aName, [string[]]$aExtra)
         $sWin = $env:windir
+        $bHasDepth = (Get-Command Get-ChildItem).Parameters.ContainsKey('Depth')
+        function Find-AssemblyFile {
+            Param([string]$sDirectory, [string]$sFilter, [int]$iRemaining)
+            Get-ChildItem -LiteralPath $sDirectory -Filter $sFilter -File -ErrorAction SilentlyContinue
+            if ($iRemaining -gt 0) {
+                foreach ($oDir in (Get-ChildItem -LiteralPath $sDirectory -Directory -ErrorAction SilentlyContinue)) {
+                    if (-not ($oDir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                        Find-AssemblyFile $oDir.FullName $sFilter ($iRemaining - 1)
+                    }
+                }
+            }
+        }
         foreach ($sName in $aName) {
             $sBase = $sName -replace '\.dll$', ''
-            $aRoots = [System.Collections.Generic.List[object]]::new()
-            $aRoots.Add(@{ Location = 'Framework'; Path = "$sWin\Microsoft.NET\Framework*\v*\$sBase.dll"; Recurse = $false })
-            $aRoots.Add(@{ Location = 'GAC'; Path = "$sWin\Microsoft.NET\assembly\GAC_*\$sBase\*\$sBase.dll"; Recurse = $false })
-            $aRoots.Add(@{ Location = 'GAC'; Path = "$sWin\assembly\GAC_*\$sBase\*\$sBase.dll"; Recurse = $false })
-            foreach ($sExtra in $aExtra) { $aRoots.Add(@{ Location = 'Extra'; Path = $sExtra; Recurse = $true }) }
+            $aRoots = @(
+                @{ Location = 'Framework'; Path = "$sWin\Microsoft.NET\Framework*\v*\$sBase.dll" }
+                @{ Location = 'GAC'; Path = "$sWin\Microsoft.NET\assembly\GAC_*\$sBase\*\$sBase.dll" }
+                @{ Location = 'GAC'; Path = "$sWin\assembly\GAC_*\$sBase\*\$sBase.dll" }
+                foreach ($sExtra in $aExtra) { @{ Location = 'Extra'; Path = $sExtra; Recurse = $true } }
+            )
             foreach ($hRoot in $aRoots) {
-                $aFiles = if ($hRoot.Recurse) { Get-ChildItem -Path $hRoot.Path -Filter "$sBase.dll" -Recurse -Depth 4 -File -ErrorAction SilentlyContinue }
-                          else { Get-ChildItem -Path $hRoot.Path -ErrorAction SilentlyContinue }
-                foreach ($oFile in @($aFiles)) {
+                $aFiles = @(if (-not $hRoot.Recurse) {
+                    Get-ChildItem -Path $hRoot.Path -ErrorAction SilentlyContinue
+                } elseif ($bHasDepth) {
+                    Get-ChildItem -LiteralPath $hRoot.Path -Filter "$sBase.dll" -Recurse -Depth 4 -File -ErrorAction SilentlyContinue
+                } else {
+                    Find-AssemblyFile $hRoot.Path "$sBase.dll" 4
+                })
+                foreach ($oFile in $aFiles) {
                     $oVi = $oFile.VersionInfo
                     [PSCustomObject][ordered]@{
                         Assembly      = $sBase

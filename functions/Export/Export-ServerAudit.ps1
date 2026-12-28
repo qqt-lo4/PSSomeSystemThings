@@ -62,10 +62,10 @@
         Local destination folder for the HTML report. Must exist.
 
     .PARAMETER Servers
-        Server names (or FQDNs) to audit. One report tab is produced per reachable server.
+        Server names (or FQDNs) to audit. The local computer is audited without WinRM.
 
     .PARAMETER Credential
-        Credentials for the remote WinRM sessions. Omit to use the current user's context.
+        Credentials for the remote WinRM sessions. The local audit always uses the current user.
 
     .PARAMETER MaxEventsPerLog
         Maximum number of events retrieved per event log, most recent first. Default: 100.
@@ -281,7 +281,15 @@
         PSSomeActiveDirectoryThings (Get-W32TimeConfiguration, Resolve-ADSidName),
         PSSomeIISThings (Get-IISSiteBinding / Get-IISApplication, only for -IISSites / -IISApplications).
 
-        2.2.0 (2026-12-28) - Installed Applications now covers the per-user programs of all user profiles (Get-InstalledPrograms -AllUsers, new 'User' column).
+        2.2.0 (2026-12-28) -
+            - Skip content scans on non-web IIS sites for HTTP-only compliance checks.
+            - Preserve error record context in warnings from parallel audits.
+            - Inventory roles and features on Windows Server and Windows client, and
+              mark dependent checks Unknown when the inventory is unavailable.
+            - Audit the local computer without WinRM and explicitly report unreachable servers.
+            - Report WinRM access or authentication failures as Error rather than Unreachable.
+            - Include per-user programs from all profiles in Installed Applications
+              (Get-InstalledPrograms -AllUsers, new 'User' column).
         2.1.0 (2026-12-24) - System Summary now shows UBR / FullBuild (OS patch revision). New -AssemblyCopies topic (.NET assembly copies, optionally in IIS
             application folders), a 'Compliance' first tab (Totals, summary page + one page per check
             with a check-details table). Compliance checks now return Status (Compliant /
@@ -434,10 +442,12 @@
         }
 
         # Validate the compliance checks and enable the topics they require.
+        $bNeedsHttpScan = $false
+        $bNeedsUnrestrictedScan = $bSelectAll -or $IISApplications.IsPresent -or $AssemblyCopies.IsPresent
         if ($Compliance) {
             foreach ($sCheck in $Compliance.Keys) {
                 $oCheck = $Compliance[$sCheck]
-                if ($oCheck -is [scriptblock]) { continue }
+                if ($oCheck -is [scriptblock]) { $bNeedsUnrestrictedScan = $true; continue }
                 if ($oCheck -isnot [System.Collections.IDictionary] -or $oCheck.Test -isnot [scriptblock]) {
                     throw "Compliance check '$sCheck' must be a scriptblock or a hashtable with a 'Test' scriptblock."
                 }
@@ -445,7 +455,12 @@
                     if (-not $sRequired) { continue }
                     if ($sRequired -notin $aTopicNames) { throw "Compliance check '$sCheck' requires unknown topic '$sRequired'." }
                     $hSel[$sRequired] = $true
+                    if ($sRequired -in 'IISApplications', 'AssemblyCopies') {
+                        if ($oCheck.IISHttpOnly -eq $true) { $bNeedsHttpScan = $true }
+                        else { $bNeedsUnrestrictedScan = $true }
+                    }
                 }
+                $bHttpOnlyScan = $bNeedsHttpScan -and -not $bNeedsUnrestrictedScan
             }
         }
 
@@ -506,9 +521,35 @@
         # The legacy form Applicable ($true = non-compliant, $false = compliant, $null = unknown) is still
         # accepted. Any failure becomes an 'Error' row, never an exception.
         function Invoke-ComplianceCheck {
-            Param([string]$sName, $oCheck, [hashtable]$hData, [string]$sServer)
-            $sbTest = if ($oCheck -is [scriptblock]) { $oCheck } else { $oCheck.Test }
+            Param([string]$sName, $oCheck, [hashtable]$hData, [string]$sServer, [hashtable]$hCollectionErrors)
             $hMeta  = if ($oCheck -is [System.Collections.IDictionary]) { $oCheck } else { @{} }
+            $oConnection = @($hData.Connection)[0]
+            $sBlockedStatus = $null
+            if (-not $oConnection.Reachable) {
+                $sBlockedStatus = $oConnection.Result
+                $sBlockedDetails = $oConnection.Error
+            } else {
+                $aFailed = @(foreach ($sTopic in $hMeta['Requires']) {
+                    if ($sTopic -and $hCollectionErrors.ContainsKey($sTopic)) {
+                        "${sTopic}: $($hCollectionErrors[$sTopic])"
+                    }
+                })
+                if ($aFailed.Count) {
+                    $sBlockedStatus = 'Unknown'
+                    $sBlockedDetails = "Required data could not be collected: $($aFailed -join '; ')"
+                }
+            }
+            if ($sBlockedStatus) {
+                return [PSCustomObject][ordered]@{
+                    Check       = $sName
+                    Status      = $sBlockedStatus
+                    Severity    = $hMeta['Severity']
+                    Details     = $sBlockedDetails
+                    Description = $hMeta['Description']
+                    Remediation = $hMeta['Remediation']
+                }
+            }
+            $sbTest = if ($oCheck -is [scriptblock]) { $oCheck } else { $oCheck.Test }
             $sStatus = 'Error'; $sDetails = $null
             try {
                 $aVars = @((New-Object System.Management.Automation.PSVariable 'Data', $hData),
@@ -541,10 +582,9 @@
         }
 
         # Evaluates the checks on one server and adds its Compliance page and summary row.
-        # $hData holds the collected topics plus 'Connection' (Server, Reachable, Error), so a check
-        # can return 'Unreachable' itself when nothing could be collected.
+        # $hData holds the collected topics plus 'Connection' (Server, Reachable, Error).
         function Add-ServerCompliance {
-            Param([string]$sServer, [int]$iSpecStart, $oConnection)
+            Param([string]$sServer, [int]$iSpecStart, $oConnection, [hashtable]$hCollectionErrors = @{})
             $hData = @{}
             foreach ($sTopic in $aTopicNames) { if ($hSel[$sTopic]) { $hData[$sTopic] = @() } }
             foreach ($hSpec in @($aSpecs | Where-Object { $_.Tab -eq $sServer -and $_.Data })) {
@@ -554,7 +594,7 @@
             }
             $hData['Connection'] = @($oConnection)
             $aCompliance = @(foreach ($sCheck in ($Compliance.Keys | Sort-Object)) {
-                Invoke-ComplianceCheck -sName $sCheck -oCheck $Compliance[$sCheck] -hData $hData -sServer $sServer
+                Invoke-ComplianceCheck -sName $sCheck -oCheck $Compliance[$sCheck] -hData $hData -sServer $sServer -hCollectionErrors $hCollectionErrors
             })
             # Placed first in the server tab.
             $aSpecs.Insert($iSpecStart, @{ Tab = $sServer; Title = 'Compliance'; Name = 'Check'; Data = $aCompliance
@@ -570,7 +610,12 @@
             $sDetails = if ($aProblem.Count) { ($aProblem | ForEach-Object { "$($_.Check) [$($_.Status)] : $($_.Details)" }) -join "`n" }
                 else { ($aCompliance | ForEach-Object { "$($_.Check) : $($_.Details)" }) -join "`n" }
             $aSummary.Add([PSCustomObject][ordered]@{ Server = $sServer; Result = $sResult; Details = $sDetails })
-            Write-Host "Server audit: '$sServer' compliance - $iNonCompliant non-compliant check(s) out of $($aCompliance.Count)." -ForegroundColor Cyan
+            if (-not $oConnection.Reachable) {
+                Write-Host "Server audit: '$sServer' compliance - $sResult; $($aCompliance.Count) check(s) not evaluated." -ForegroundColor Cyan
+            } else {
+                    $iUnknown = @($aCompliance | Where-Object { $_.Status -eq 'Unknown' }).Count
+                    Write-Host "Server audit: '$sServer' compliance - $iNonCompliant non-compliant, $iUnknown unknown check(s) out of $($aCompliance.Count)." -ForegroundColor Cyan
+            }
         }
 
         # Base collection split into four scriptblocks (summary / services /
@@ -589,6 +634,7 @@
                 ComputerName      = $env:COMPUTERNAME
                 Domain            = $cs.Domain
                 OS                = $os.Caption
+                ProductType       = $os.ProductType
                 Version           = $os.Version
                 Build             = $os.BuildNumber
                 UBR               = $iUbr
@@ -622,19 +668,6 @@
                     PathName    = $_.PathName
                 }
             } | Sort-Object DisplayName
-        }
-
-        $sbFeatures = {
-            if (-not (Get-Command Get-WindowsFeature -ErrorAction SilentlyContinue)) { return }
-            Get-WindowsFeature -ErrorAction SilentlyContinue |
-                Where-Object { $_.Installed } |
-                ForEach-Object {
-                    [PSCustomObject][ordered]@{
-                        Name        = $_.Name
-                        DisplayName = $_.DisplayName
-                        FeatureType = $_.FeatureType
-                    }
-                } | Sort-Object DisplayName
         }
 
         # Hotfixes read from the CBS (Component-Based Servicing) registry hive
@@ -698,6 +731,9 @@
         $aSummary   = [System.Collections.Generic.List[object]]::new()
         $iServer    = 0
 
+        $aLocalNames = @('.', 'localhost', '127.0.0.1', '::1', $env:COMPUTERNAME)
+        $sDnsSuffix = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().DomainName
+        if ($env:COMPUTERNAME -and $sDnsSuffix) { $aLocalNames += "$env:COMPUTERNAME.$sDnsSuffix" }
         foreach ($sServer in $aWorkServers) {
             $iServer++
             Write-Progress -Id 1 -Activity $sCallerName `
@@ -709,25 +745,40 @@
             if ($Credential) { $hSessionParams.Credential = $Credential }
 
             $oSession = $null
+            $hCollect = @{}
             try {
-                $oSession = New-PSSession @hSessionParams
-            } catch {
-                Write-Warning "$sCallerName : cannot open a session to '$sServer' - $($_.Exception.Message)"
-                $aTabs += $sServer
-                $sConnError = "Cannot open a session: $($_.Exception.Message)"
-                $iUnreachStart = $aSpecs.Count
-                $aSpecs.Add(@{ Tab = $sServer; Title = 'Collection error'; Name = 'Server'
-                    Data = @([PSCustomObject]@{ Server = $sServer; Reachable = $false; Error = $sConnError }) })
-                if ($Compliance -and $Compliance.Count) {
-                    Add-ServerCompliance -sServer $sServer -iSpecStart $iUnreachStart -oConnection ([PSCustomObject]@{ Server = $sServer; Reachable = $false; Error = $sConnError })
+                if ($sServer -in $aLocalNames -or $sServer.TrimEnd('.') -in $aLocalNames) {
+                    if ($Credential) { Write-Verbose "Local audit of '$sServer' uses the current account, not -Credential." }
                 } else {
-                    $aSummary.Add([PSCustomObject][ordered]@{ Server = $sServer; Result = 'Unreachable'; Details = $sConnError })
+                    $oSession = New-PSSession @hSessionParams
+                    $hCollect.Session = $oSession
+                }
+            } catch {
+                $oSessionError = $_
+                $bAccessDenied = $oSessionError.CategoryInfo.Category -in 'PermissionDenied', 'AuthenticationError' -or
+                    $oSessionError.FullyQualifiedErrorId -match '^AccessDenied(?:,|$)' -or
+                    ($oSessionError.Exception -is [System.Management.Automation.Remoting.PSRemotingTransportException] -and
+                        $oSessionError.Exception.ErrorCode -in 5, -2147024891)
+                $sConnResult = if ($bAccessDenied) { 'Error' } else { 'Unreachable' }
+                $sConnError = if ($bAccessDenied) { "WinRM access or authentication failed: $($oSessionError.Exception.Message)" }
+                    else { "Cannot open a session: $($oSessionError.Exception.Message)" }
+                Write-Warning "$sCallerName : '$sServer' - $sConnError"
+                $aTabs += $sServer
+                $iUnreachStart = $aSpecs.Count
+                $oConnection = [PSCustomObject]@{ Server = $sServer; Reachable = $false; Result = $sConnResult; Error = $sConnError }
+                $aSpecs.Add(@{ Tab = $sServer; Title = 'Collection error'; Name = 'Server'
+                    Data = @($oConnection) })
+                if ($Compliance -and $Compliance.Count) {
+                    Add-ServerCompliance -sServer $sServer -iSpecStart $iUnreachStart -oConnection $oConnection
+                } else {
+                    $aSummary.Add([PSCustomObject][ordered]@{ Server = $sServer; Result = $sConnResult; Details = $sConnError })
                 }
                 continue
             }
 
             $aTabs += $sServer
             $iSpecStart = $aSpecs.Count
+            $hCollectionErrors = @{}
             try {
                 # --- Base info: summary / services / features / hotfixes ---
                 # Split into four Invoke-Command calls so each advances the
@@ -738,7 +789,7 @@
 
                 if ($hSel.SystemSummary) {
                     Update-InnerProgress 'System summary'
-                    try { $oBase.Summary = Invoke-Command -Session $oSession -ScriptBlock $sbSummary }
+                    try { $oBase.Summary = Invoke-Command @hCollect -ScriptBlock $sbSummary }
                     catch { Write-Warning "$sCallerName : '$sServer' system summary - $($_.Exception.Message)" }
                 }
 
@@ -746,40 +797,56 @@
 
                 if ($bNeedServices) {
                     Update-InnerProgress 'Services'
-                    try { $oBase.Services = @(Invoke-Command -Session $oSession -ScriptBlock $sbServices) }
+                    try { $oBase.Services = @(Invoke-Command @hCollect -ScriptBlock $sbServices) }
                     catch { Write-Warning "$sCallerName : '$sServer' services - $($_.Exception.Message)" }
                 }
 
                 if ($hSel.RolesFeatures) {
                     Update-InnerProgress 'Roles & Features'
-                    try { $oBase.Features = @(Invoke-Command -Session $oSession -ScriptBlock $sbFeatures) }
-                    catch { Write-Warning "$sCallerName : '$sServer' roles & features - $($_.Exception.Message)" }
+                    try {
+                        $aFeatures = @(Get-WindowsFeatureInventory @hCollect -ErrorAction Stop)
+                        $oIisFeature = $aFeatures | Where-Object { $_.Name -in 'Web-Server', 'IIS-WebServerRole' -and $null -eq $_.Installed } | Select-Object -First 1
+                        if ($oIisFeature) { throw "IIS feature '$($oIisFeature.Name)' has an indeterminate state: $($oIisFeature.State)." }
+                        # Keep the existing RolesFeatures identifier for IIS checks.
+                        $oBase.Features = @($aFeatures | Where-Object Installed | Select-Object -Property @(
+                            @{ Name = 'Name'; Expression = { if ($_.Name -eq 'IIS-WebServerRole') { 'Web-Server' } else { $_.Name } } }
+                            'DisplayName', 'FeatureType', 'Installed', 'State'
+                            @{ Name = 'NativeName'; Expression = { $_.Name } }
+                        ))
+                    }
+                    catch {
+                        $sFeatureError = $_.Exception.Message
+                        $hCollectionErrors['RolesFeatures'] = $sFeatureError
+                        Write-Warning "$sCallerName : '$sServer' roles & features - $sFeatureError"
+                        $aSpecs.Add(@{ Tab = $sServer; Title = 'Roles & Features - Collection error'; Name = 'Topic'
+                            Data = @([PSCustomObject]@{ Topic = 'Roles & Features'; Error = $sFeatureError }) })
+                    }
                 }
 
                 if ($hSel.Hotfixes) {
                     Update-InnerProgress 'Hotfixes'
-                    try { $oBase.Hotfixes = @(Invoke-Command -Session $oSession -ScriptBlock $sbHotfixes) }
+                    try { $oBase.Hotfixes = @(Invoke-Command @hCollect -ScriptBlock $sbHotfixes) }
                     catch { Write-Warning "$sCallerName : '$sServer' hotfixes - $($_.Exception.Message)" }
                 }
 
                 # --- Network adapters (reused module function) ---
                 if ($hSel.NetworkAdapters) { Update-InnerProgress 'Network'
                 try {
-                    $aNet = @(Get-IPConfiguration -Session $oSession)
+                    $aNet = @(Get-IPConfiguration @hCollect)
                     if ($aNet.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Network Adapters'; Name = 'InterfaceName'; Data = $aNet }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' network - $($_.Exception.Message)" } }
 
                 # --- Network routes (reused module function) ---
                 if ($hSel.NetworkRoutes) { Update-InnerProgress 'Routes'
                 try {
-                    $aRoute = @(Get-NetworkRoute -Session $oSession)
+                    $aRoute = @(Get-NetworkRoute @hCollect)
                     if ($aRoute.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Network Routes'; Name = 'Destination'; Data = $aRoute }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' routes - $($_.Exception.Message)" } }
 
                 # --- Disks / volumes (reused module function) ---
                 if ($hSel.Disks) { Update-InnerProgress 'Volumes'
                 try {
-                    $aVol = @(Get-Volume -Session $oSession |
+                    $aVol = @(Get-Volume @hCollect |
                         Where-Object { $_.Size -gt 0 } |
                         ForEach-Object {
                             [PSCustomObject][ordered]@{
@@ -799,7 +866,7 @@
                 # --- Hosts file entries (reused module function; Hostnames array joined for display) ---
                 if ($hSel.HostsFile) { Update-InnerProgress 'Hosts file'
                 try {
-                    $aHostsFile = @(Get-HostsFileEntry -Session $oSession |
+                    $aHostsFile = @(Get-HostsFileEntry @hCollect |
                         Select-Object IPAddress, @{ Name = 'Hostnames'; Expression = { $_.Hostnames -join ', ' } })
                     if ($aHostsFile.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Hosts File'; Name = 'IPAddress'; Data = $aHostsFile }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' hosts file - $($_.Exception.Message)" } }
@@ -807,7 +874,7 @@
                 # --- Installed applications (reused module function) ---
                 if ($hSel.InstalledApps) { Update-InnerProgress 'Apps'
                 try {
-                    $aApps = @(Get-InstalledPrograms -Session $oSession -ProgramAndFeatures -AllUsers |
+                    $aApps = @(Get-InstalledPrograms @hCollect -ProgramAndFeatures -AllUsers |
                         Select-Object Name, Version, Publisher, InstallDate, Scope, User |
                         Sort-Object Name)
                     if ($aApps.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Installed Applications'; Name = 'Name'; Data = $aApps }) }
@@ -816,7 +883,7 @@
                 # --- Local users / groups (reused module functions) ---
                 if ($hSel.LocalUsers) { Update-InnerProgress 'Local users'
                 try {
-                    $aUsers = @(Get-LocalUserAccount -Session $oSession)
+                    $aUsers = @(Get-LocalUserAccount @hCollect)
                     if ($aUsers.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Local Users'; Name = 'Name'; Data = $aUsers }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' local users - $($_.Exception.Message)" } }
 
@@ -825,14 +892,14 @@
                 $aGroups = @()
                 if ($bNeedGroups) { Update-InnerProgress 'Local groups'
                 try {
-                    $aGroups = @(Get-LocalGroupMembership -Session $oSession)
+                    $aGroups = @(Get-LocalGroupMembership @hCollect)
                     if ($hSel.LocalGroups -and $aGroups.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Local Groups'; Name = 'Name'; Data = $aGroups }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' local groups - $($_.Exception.Message)" } }
 
                 # --- Opened sessions / logged-on users (reused module function) ---
                 if ($hSel.Sessions) { Update-InnerProgress 'Sessions'
                 try {
-                    $aSess = @(Get-OpenedSessions -Session $oSession |
+                    $aSess = @(Get-OpenedSessions @hCollect |
                         Select-Object Domain, Name, LogonType, AuthenticationPackage, StartTime, LogonId |
                         Sort-Object LogonId -Unique)
                     if ($aSess.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Opened Sessions'; Name = 'Name'; Data = $aSess }) }
@@ -846,7 +913,7 @@
                 # $false keeps the administrative shares (C$, ADMIN$, IPC$, ...) in the report.
                 if ($hSel.Shares) { Update-InnerProgress 'Shares'
                 try {
-                    $aShares = @(Get-FileServerShares -Session $oSession -IncludeNTFS -ExcludeSystem $false `
+                    $aShares = @(Get-FileServerShares @hCollect -IncludeNTFS -ExcludeSystem $false `
                         -IncludeRegistryShares -IncludeWmiShares)
                     if ($aShares.Count) {
                         # Shares table: hide the per-server column (the whole tab is
@@ -882,7 +949,7 @@
                 # --- Third-party drivers (reused module function) ---
                 if ($hSel.Drivers) { Update-InnerProgress 'Drivers'
                 try {
-                    $aDrv = @(Get-ThirdPartyDriver -Session $oSession)
+                    $aDrv = @(Get-ThirdPartyDriver @hCollect)
                     if ($aDrv.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Third-Party Drivers'; Name = 'Device'; Data = $aDrv; Sort = @('Provider', 'Device') }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' drivers - $($_.Exception.Message)" } }
                 if ($oBase.Hotfixes -and @($oBase.Hotfixes).Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Hotfixes';         Name = 'HotFixID'; Data = @($oBase.Hotfixes); Sort = @(@{ InstalledOn = 'DESC' }) }) }
@@ -890,14 +957,14 @@
                 # --- Pending reboot (reused module function) ---
                 if ($hSel.PendingReboot) { Update-InnerProgress 'Pending reboot'
                 try {
-                    $aReboot = @(Get-PendingReboot -Session $oSession)
+                    $aReboot = @(Get-PendingReboot @hCollect)
                     if ($aReboot.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Pending Reboot'; Name = 'RebootPending'; Data = $aReboot }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' pending reboot - $($_.Exception.Message)" } }
 
                 # --- Windows Update configuration / status (reused module function) ---
                 if ($hSel.WindowsUpdate) { Update-InnerProgress 'Windows update'
                 try {
-                    $aWu = @(Get-WindowsUpdateConfiguration -Session $oSession)
+                    $aWu = @(Get-WindowsUpdateConfiguration @hCollect)
                     if ($aWu.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Windows Update'; Name = 'NotificationLevel'; Data = $aWu }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' windows update - $($_.Exception.Message)" } }
 
@@ -913,10 +980,10 @@
                 # --- Framework & PowerShell versions (reused module functions) ---
                 if ($hSel.Versions) { Update-InnerProgress 'Versions'
                 try {
-                    $oDotNet = Get-DotNetVersions -Session $oSession
+                    $oDotNet = Get-DotNetVersions @hCollect
                     if ($oDotNet) {
                         try {
-                            $oPsv = Get-PSVersion -Session $oSession
+                            $oPsv = Get-PSVersion @hCollect
                             if ($oPsv -and $oPsv.PSVersion) { $oDotNet | Add-Member -NotePropertyName 'PowerShell' -NotePropertyValue "$($oPsv.PSVersion)" -Force }
                         } catch {}
                         $aSpecs.Add(@{ Tab = $sServer; Title = 'Framework & PowerShell Versions'; Name = 'PowerShell'; Data = @($oDotNet) })
@@ -926,7 +993,7 @@
                 # --- IIS sites & bindings (reused module function; nothing returned when IIS is absent) ---
                 if ($hSel.IISSites) { Update-InnerProgress 'IIS sites'
                 try {
-                    $aIis = @(Get-IISSiteBinding -Session $oSession)
+                    $aIis = @(Get-IISSiteBinding @hCollect)
                     if ($aIis.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'IIS Sites & Bindings'; Name = 'Site'; Data = $aIis
                         ColumnOrder = @('Site', 'State', 'Protocol', 'IPAddress', 'Port', 'HostHeader', 'Listening', 'SslFlags', 'AppPool', 'RuntimeVersion', 'PipelineMode', 'AppPoolIdentity', 'PhysicalPath')
                         Hidden = @('SiteId', 'BindingInformation', 'CertificateHash', 'Enable32Bit') }) }
@@ -935,7 +1002,9 @@
                 $aIisApp = @()
                 if ($hSel.IISApplications) { Update-InnerProgress 'IIS applications'
                 try {
-                    $aIisApp = @(Get-IISApplication -Session $oSession)
+                    $hIisApp = @{}
+                    if ($bHttpOnlyScan) { $hIisApp.HttpOnlyContentScan = $true }
+                    $aIisApp = @(Get-IISApplication @hCollect @hIisApp)
                     if ($aIisApp.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'IIS Applications'; Name = 'Application'; Data = $aIisApp
                         ColumnOrder = @('Application', 'SiteState', 'Bindings', 'AppPool', 'RuntimeVersion', 'PipelineMode', 'PoolIdentity', 'ServerSideFiles', 'HasBin', 'BinDllCount', 'HasGlobalAsax', 'TargetFramework', 'CompilationDebug', 'AuthenticationMode', 'WorkerProcessIds', 'AspNetLoaded', 'LastLogWrite', 'PhysicalPath')
                         Hidden = @('SiteId', 'Site', 'Path') }) }
@@ -944,11 +1013,11 @@
                 # Assembly copies, including copies embedded in IIS application folders when those were collected.
                 if ($hSel.AssemblyCopies) { Update-InnerProgress 'Assembly copies'
                 try {
-                    $hAsm = @{ Name = $AssemblyName; Session = $oSession }
+                    $hAsm = @{ Name = $AssemblyName }
                     if ($hSel.IISApplications -and $aIisApp) {
                         $hAsm.ExtraPath = @($aIisApp | Where-Object { $_.PhysicalPath -and $_.PathExists } | ForEach-Object { $_.PhysicalPath } | Select-Object -Unique)
                     }
-                    $aAsm = @(Get-DotNetAssemblyCopy @hAsm | Sort-Object Path -Unique)
+                    $aAsm = @(Get-DotNetAssemblyCopy @hCollect @hAsm | Sort-Object Path -Unique)
                     if ($aAsm.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = '.NET Assembly Copies'; Name = 'Path'; Data = $aAsm
                         ColumnOrder = @('Assembly', 'Version', 'Runtime', 'Location', 'LastWriteTime', 'Path') }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' assembly copies - $($_.Exception.Message)" } }
@@ -965,14 +1034,14 @@
                 $aPorts = @()
                 if ($hSel.ListeningPorts) {
                     Update-InnerProgress 'Listening ports'
-                    try { $aPorts = @(Get-ListeningPort -Session $oSession) }
+                    try { $aPorts = @(Get-ListeningPort @hCollect) }
                     catch { Write-Warning "$sCallerName : '$sServer' listening ports - $($_.Exception.Message)" }
                 }
 
                 $aProc = @()
                 if ($hSel.Processes) {
                     Update-InnerProgress 'Processes'
-                    try { $aProc = @(Get-ProcessSnapshot -Session $oSession) }
+                    try { $aProc = @(Get-ProcessSnapshot @hCollect) }
                     catch { Write-Warning "$sCallerName : '$sServer' processes - $($_.Exception.Message)" }
                 }
 
@@ -998,28 +1067,28 @@
                 # --- Startup items (reused module function) ---
                 if ($hSel.StartupItems) { Update-InnerProgress 'Startup items'
                 try {
-                    $aStartup = @(Get-StartupItem -Session $oSession)
+                    $aStartup = @(Get-StartupItem @hCollect)
                     if ($aStartup.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Startup Items'; Name = 'Name'; Data = $aStartup }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' startup items - $($_.Exception.Message)" } }
 
                 # --- Scheduled tasks, non-Microsoft (reused module function) ---
                 if ($hSel.ScheduledTasks) { Update-InnerProgress 'Scheduled tasks'
                 try {
-                    $aTasks = @(Get-NonMicrosoftScheduledTask -Session $oSession)
+                    $aTasks = @(Get-NonMicrosoftScheduledTask @hCollect)
                     if ($aTasks.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Scheduled Tasks'; Name = 'TaskName'; Data = $aTasks }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' scheduled tasks - $($_.Exception.Message)" } }
 
                 # --- Local password & lockout policy (reused module function) ---
                 if ($hSel.PasswordPolicy) { Update-InnerProgress 'Password policy'
                 try {
-                    $aPwd = @(Get-LocalPasswordPolicy -Session $oSession)
+                    $aPwd = @(Get-LocalPasswordPolicy @hCollect)
                     if ($aPwd.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Local Password Policy'; Name = 'MinimumPasswordLength'; Data = $aPwd }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' password policy - $($_.Exception.Message)" } }
 
                 # --- User Rights Assignment (reused module function; Accounts array joined) ---
                 if ($hSel.UserRights) { Update-InnerProgress 'User rights'
                 try {
-                    $aUra = @(Get-UserRightsAssignment -Session $oSession |
+                    $aUra = @(Get-UserRightsAssignment @hCollect |
                         Select-Object Privilege, @{ Name = 'Accounts'; Expression = { $_.Accounts -join '; ' } })
                     if ($aUra.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'User Rights Assignment'; Name = 'Privilege'; Data = $aUra }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' user rights - $($_.Exception.Message)" } }
@@ -1027,34 +1096,34 @@
                 # --- Audit policy (reused module function) ---
                 if ($hSel.AuditPolicy) { Update-InnerProgress 'Audit policy'
                 try {
-                    $aAudit = @(Get-AuditPolicySetting -Session $oSession)
+                    $aAudit = @(Get-AuditPolicySetting @hCollect)
                     if ($aAudit.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Audit Policy'; Name = 'Subcategory'; Data = $aAudit }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' audit policy - $($_.Exception.Message)" } }
 
                 # --- PowerShell logging configuration (reused module function) ---
                 if ($hSel.PowerShellLogging) { Update-InnerProgress 'Powershell logging'
                 try {
-                    $aPsLog = @(Get-PowerShellLoggingConfiguration -Session $oSession)
+                    $aPsLog = @(Get-PowerShellLoggingConfiguration @hCollect)
                     if ($aPsLog.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'PowerShell Logging'; Name = 'ScriptBlockLogging'; Data = $aPsLog }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' powershell logging - $($_.Exception.Message)" } }
 
                 # --- Security posture: firewall / SMB / Defender / BitLocker / certificates ---
                 if ($hSel.Firewall) { Update-InnerProgress 'Firewall'
                 try {
-                    $aFw = @(Get-FirewallProfileStatus -Session $oSession)
+                    $aFw = @(Get-FirewallProfileStatus @hCollect)
                     if ($aFw.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Firewall Profiles'; Name = 'Profile'; Data = $aFw }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' firewall - $($_.Exception.Message)" } }
 
                 # Inbound Allow rules of the effective (enabled + adapter-bound) profiles only.
                 if ($hSel.FirewallRules) { Update-InnerProgress 'Firewall rules'
                 try {
-                    $aFwRules = @(Get-FirewallRule -Session $oSession -ActiveProfilesOnly)
+                    $aFwRules = @(Get-FirewallRule @hCollect -ActiveProfilesOnly)
                     if ($aFwRules.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Firewall Rules (inbound allow)'; Name = 'DisplayName'; Data = $aFwRules }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' firewall rules - $($_.Exception.Message)" } }
 
                 if ($hSel.RDP) { Update-InnerProgress 'RDP'
                 try {
-                    $aRdp = @(Get-RDPConfiguration -Session $oSession)
+                    $aRdp = @(Get-RDPConfiguration @hCollect)
                     if ($aRdp.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'RDP Configuration'; Name = 'RDPEnabled'; Data = $aRdp }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' RDP - $($_.Exception.Message)" } }
 
@@ -1063,7 +1132,7 @@
                 # (no hard-coded table). Supersedes the earlier UAC/LSA-only registry snapshot.
                 if ($hSel.SecurityOptions) { Update-InnerProgress 'Security options'
                 try {
-                    $aSecOpt = @(Get-LocalSecurityOption -Session $oSession)
+                    $aSecOpt = @(Get-LocalSecurityOption @hCollect)
                     if ($aSecOpt.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Security Options'; Name = 'Option'; Data = $aSecOpt; Sort = @('Option') }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' security options - $($_.Exception.Message)" } }
 
@@ -1071,44 +1140,44 @@
                 # the host's ADMX/ADML catalog. This is the local policy that gpresult often omits.
                 if ($hSel.AdministrativeTemplates) { Update-InnerProgress 'Administrative templates'
                 try {
-                    $aAdmTpl = @(Get-LocalAdministrativeTemplate -Session $oSession)
+                    $aAdmTpl = @(Get-LocalAdministrativeTemplate @hCollect)
                     if ($aAdmTpl.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Administrative Templates (Local GPO)'; Name = 'Policy'; Data = $aAdmTpl; Sort = @('Scope', 'Policy') }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' administrative templates - $($_.Exception.Message)" } }
 
                 if ($hSel.SMB) { Update-InnerProgress 'SMB config'
                 try {
-                    $aSmb = @(Get-SmbServerSecurityConfiguration -Session $oSession)
+                    $aSmb = @(Get-SmbServerSecurityConfiguration @hCollect)
                     if ($aSmb.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'SMB Server Configuration'; Name = 'EnableSMB1Protocol'; Data = $aSmb }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' SMB config - $($_.Exception.Message)" } }
 
                 if ($hSel.Defender) { Update-InnerProgress 'Defender'
                 try {
-                    $aDef = @(Get-DefenderStatus -Session $oSession)
+                    $aDef = @(Get-DefenderStatus @hCollect)
                     if ($aDef.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Windows Defender'; Name = 'AMServiceEnabled'; Data = $aDef }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' Defender - $($_.Exception.Message)" } }
 
                 if ($hSel.DefenderExclusions) { Update-InnerProgress 'Defender exclusions'
                 try {
-                    $aDefExcl = @(Get-DefenderExclusion -Session $oSession)
+                    $aDefExcl = @(Get-DefenderExclusion @hCollect)
                     if ($aDefExcl.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Defender Exclusions'; Name = 'Value'; Data = $aDefExcl; Sort = @('Type', 'Value') }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' Defender exclusions - $($_.Exception.Message)" } }
 
                 # Windows Security Center (root\SecurityCenter2) - client OS only; empty on Server.
                 if ($hSel.SecurityCenter) { Update-InnerProgress 'Security center'
                 try {
-                    $aWsc = @(Get-SecurityCenterProduct -Session $oSession)
+                    $aWsc = @(Get-SecurityCenterProduct @hCollect)
                     if ($aWsc.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Windows Security Center'; Name = 'ProductName'; Data = $aWsc }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' security center - $($_.Exception.Message)" } }
 
                 if ($hSel.BitLocker) { Update-InnerProgress 'BitLocker'
                 try {
-                    $aBl = @(Get-BitLockerStatus -Session $oSession)
+                    $aBl = @(Get-BitLockerStatus @hCollect)
                     if ($aBl.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'BitLocker'; Name = 'MountPoint'; Data = $aBl }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' BitLocker - $($_.Exception.Message)" } }
 
                 if ($hSel.Certificates) { Update-InnerProgress 'Certificates'
                 try {
-                    $aCert = @(Get-MachineCertificate -Session $oSession)
+                    $aCert = @(Get-MachineCertificate @hCollect)
                     if ($aCert.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Machine Certificates'; Name = 'Subject'; Data = $aCert; Sort = @(@{ NotAfter = 'ASC' }) }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' certificates - $($_.Exception.Message)" } }
 
@@ -1117,8 +1186,8 @@
                 if ($hSel.TrustedCertificates) { Update-InnerProgress 'Trusted certs'
                 try {
                     $aRootCa = @(
-                        @(Get-MachineCertificate -Session $oSession -StoreName Root | Select-Object @{ Name = 'Store'; Expression = { 'Root' } }, *) +
-                        @(Get-MachineCertificate -Session $oSession -StoreName CA   | Select-Object @{ Name = 'Store'; Expression = { 'CA' } }, *)
+                        @(Get-MachineCertificate @hCollect -StoreName Root | Select-Object @{ Name = 'Store'; Expression = { 'Root' } }, *) +
+                        @(Get-MachineCertificate @hCollect -StoreName CA   | Select-Object @{ Name = 'Store'; Expression = { 'CA' } }, *)
                     )
                     if ($aRootCa.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Trusted Root & CA Certificates'; Name = 'Subject'; Data = $aRootCa; Sort = @('Store', 'Subject') }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' trusted certs - $($_.Exception.Message)" } }
@@ -1129,7 +1198,7 @@
                 # ExternalSections mechanism, which would hide the other tables).
                 if ($hSel.GPOResult) { Update-InnerProgress 'Gpresult'
                 try {
-                    $sGpHtml = Get-GPResultHtml -Session $oSession
+                    $sGpHtml = Get-GPResultHtml @hCollect
                     if ($sGpHtml) {
                         $sGpFile = 'gpresult_' + ($sServer -replace '[^\w\-]', '_').ToLower() + '.html'
                         $aGpResults.Add([PSCustomObject]@{ FileName = $sGpFile; Html = $sGpHtml })
@@ -1140,14 +1209,14 @@
                 # --- Event log configuration (reused module function) ---
                 if ($hSel.EventLogConfig) { Update-InnerProgress 'Event log config'
                 try {
-                    $aLogCfg = @(Get-EventLogConfiguration -Session $oSession -WindowsLogs $aWindowsLogs)
+                    $aLogCfg = @(Get-EventLogConfiguration @hCollect -WindowsLogs $aWindowsLogs)
                     if ($aLogCfg.Count) { $aSpecs.Add(@{ Tab = $sServer; Title = 'Event Log Configuration'; Name = 'LogName'; Data = $aLogCfg }) }
                 } catch { Write-Warning "$sCallerName : '$sServer' event log config - $($_.Exception.Message)" } }
 
                 # --- Event entries: one table per populated log, newest first ---
                 if ($hSel.EventEntries) { Update-InnerProgress 'Events'
                 try {
-                    $aEvents = @(Get-EventLogEntry -Session $oSession -WindowsLogs $aWindowsLogs -MaxEventsPerLog $MaxEventsPerLog)
+                    $aEvents = @(Get-EventLogEntry @hCollect -WindowsLogs $aWindowsLogs -MaxEventsPerLog $MaxEventsPerLog)
                     if ($aEvents.Count) {
                         $aGrouped = $aEvents | Group-Object LogName
                         $aOrdered = $aGrouped | Sort-Object @{ Expression = { $_.Name -notin $aWindowsLogs } }, Name
@@ -1162,13 +1231,13 @@
 
                 Write-Host "Server audit: '$sServer' collected." -ForegroundColor Cyan
             } finally {
-                Remove-PSSession -Session $oSession -ErrorAction SilentlyContinue
+                if ($oSession) { Remove-PSSession -Session $oSession -ErrorAction SilentlyContinue }
                 Write-Progress -Id 2 -ParentId 1 -Activity $sServer -Completed
             }
 
             # --- Compliance: evaluate the checks on this server's collected data ---
             if ($Compliance -and $Compliance.Count) {
-                Add-ServerCompliance -sServer $sServer -iSpecStart $iSpecStart -oConnection ([PSCustomObject]@{ Server = $sServer; Reachable = $true; Error = $null })
+                Add-ServerCompliance -sServer $sServer -iSpecStart $iSpecStart -oConnection ([PSCustomObject]@{ Server = $sServer; Reachable = $true; Error = $null }) -hCollectionErrors $hCollectionErrors
             }
         }
         } # end of $sbAudit
@@ -1234,6 +1303,7 @@
                         aComplianceText = $hComplianceText; Compliance = $null; sBaseName = $sBaseName
                         aWindowsLogs = $aWindowsLogs; MaxEventsPerLog = $MaxEventsPerLog; AssemblyName = $AssemblyName
                         bNeedServices = $bNeedServices; bNeedGroups = $bNeedGroups; aModulePaths = $aModulePaths
+                        bHttpOnlyScan = $bHttpOnlyScan
                         sAuditText = $sbAudit.ToString()
                     }
                     $oPs = [powershell]::Create()
@@ -1254,7 +1324,19 @@
                         $oRes = $oJob.Ps.EndInvoke($oJob.Handle) | Select-Object -Last 1
                         foreach ($oW in $oJob.Ps.Streams.Warning) { Write-Warning "$($oW.Message)" }
                         foreach ($oI in $oJob.Ps.Streams.Information) { Write-Host "$($oI.MessageData)" -ForegroundColor Cyan }
-                        foreach ($oE in $oJob.Ps.Streams.Error) { Write-Warning "$sCallerName : '$($oJob.Server)' - $($oE.Exception.Message)" }
+                        foreach ($oE in $oJob.Ps.Streams.Error) {
+                            $sCommand = $oE.InvocationInfo.MyCommand.Name
+                            if (-not $sCommand) { $sCommand = $oE.CategoryInfo.Activity }
+                            $aErrorContext = @(
+                                if ($sCommand) { "Command: $sCommand" }
+                                if ($oE.CategoryInfo.Category) { "Category: $($oE.CategoryInfo.Category)" }
+                                if ($oE.FullyQualifiedErrorId) { "ErrorId: $($oE.FullyQualifiedErrorId)" }
+                                if ($oE.CategoryInfo.TargetName) { "Target: $($oE.CategoryInfo.TargetName)" }
+                                if ($oE.ScriptStackTrace) { "Stack: $($oE.ScriptStackTrace -replace '\r?\n', ' <- ')" }
+                            )
+                            $sContext = if ($aErrorContext.Count) { " [$($aErrorContext -join '; ')]" } else { '' }
+                            Write-Warning "$sCallerName : '$($oJob.Server)' - $($oE.Exception.Message)$sContext"
+                        }
                         if ($oRes) {
                             foreach ($oSpec in $oRes.Specs)        { $aSpecs.Add($oSpec) }
                             foreach ($oGp in $oRes.GpResults)      { $aGpResults.Add($oGp) }

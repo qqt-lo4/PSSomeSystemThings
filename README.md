@@ -75,6 +75,7 @@ Test-IsAdmin
 | `Get-SystemInfo` | Retrieves comprehensive system information |
 | `Get-SystemLocales` | Retrieves system locales in various formats |
 | `Test-WindowsFeatureInstalled` | Tests if a Windows Optional Feature is enabled |
+| `Get-WindowsFeatureInventory` | Inventories Windows Server roles or Windows client optional features, locally or through a PowerShell session |
 
 ### KnownFolders
 
